@@ -1,15 +1,24 @@
 package com.rssh.app
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
 
 class MainActivity : TauriActivity() {
+    private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
     private var backNavigationEnabled = false
     private var imeVisible = false
     private lateinit var onBackRequested: () -> Unit
@@ -23,6 +32,17 @@ class MainActivity : TauriActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         onBackPressedDispatcher.addCallback(this, backCallback)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                SshKeepAliveService.sessionsActive.collect { active ->
+                    if (active) {
+                        SshKeepAliveService.startIfNeeded(this@MainActivity)
+                        requestSshNotificationsOnce()
+                    }
+                }
+            }
+        }
 
         val content = findViewById<android.view.View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
@@ -41,6 +61,15 @@ class MainActivity : TauriActivity() {
             WindowInsetsCompat.CONSUMED
         }
         hideStatusBar()
+    }
+
+    private fun requestSshNotificationsOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        val preferences = getPreferences(MODE_PRIVATE)
+        if (preferences.getBoolean("sshNotificationsRequested", false)) return
+        preferences.edit().putBoolean("sshNotificationsRequested", true).apply()
+        requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     override fun onWebViewCreate(webView: WebView) {

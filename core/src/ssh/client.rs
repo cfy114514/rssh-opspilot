@@ -758,6 +758,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (app, mut events) = crate::ssh::test_support::headless_host();
+        let (activity, count) = tokio::sync::watch::channel(0);
+        let app = app.with_ssh_activity(activity);
         let session_id = uuid::Uuid::new_v4().to_string();
         let owner = crate::state::SessionOwner::Headless(uuid::Uuid::new_v4());
         let state = app.state();
@@ -808,12 +810,14 @@ mod tests {
         let (result, ()) = timeout(Duration::from_secs(5), async {
             tokio::join!(connect(params), async {
                 let (stream, _) = listener.accept().await.unwrap();
+                assert_eq!(*count.borrow(), 1);
                 drop(stream);
             })
         })
         .await
         .expect("connection should fail promptly");
         assert!(result.is_err());
+        assert_eq!(*count.borrow(), 0);
 
         let (event, payload) = events.try_recv().unwrap();
         assert_eq!(event, format!("ssh:data:{session_id}"));
@@ -1102,6 +1106,7 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
         known_hosts_path,
         timeout_secs,
     } = params;
+    let activity = app.track_ssh_session();
     let log: LogFn = match log_session_id.clone() {
         Some(sid) => {
             let app2 = app.clone();
@@ -1184,6 +1189,7 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
             terminal_encoding,
         )
         .await;
+        drop(activity);
     });
 
     Ok(ConnectResult {
