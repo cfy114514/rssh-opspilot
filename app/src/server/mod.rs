@@ -2753,71 +2753,73 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn blocking_reads_leave_headless_control_commands_responsive() {
-        for (command, args, expected) in [
-            ("get_setting", json!({ "key": "theme" }), json!("dark")),
-            ("list_profiles", json!({}), json!([])),
-        ] {
-            let (state, _dir) = test_state();
-            crate::db::settings::set(&state.db, "theme", "dark").unwrap();
-            let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
-            let (tx, _rx) = mpsc::unbounded_channel();
-            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let db = state.db.clone();
-            let holder = std::thread::spawn(move || {
-                db.with_transaction(|_| {
-                    locked_tx.send(()).unwrap();
-                    // Watchdog only: the control command should release the lock.
-                    // A blocking runtime needs this escape hatch to fail, not hang.
-                    Ok(release_rx
-                        .recv_timeout(std::time::Duration::from_secs(1))
-                        .is_ok())
-                })
-                .unwrap()
-            });
-            locked_rx.recv().unwrap();
+    #[test]
+    fn blocking_reads_leave_headless_control_commands_responsive() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (command, args, expected) in [
+                ("get_setting", json!({ "key": "theme" }), json!("dark")),
+                ("list_profiles", json!({}), json!([])),
+            ] {
+                let (state, _dir) = test_state();
+                crate::db::settings::set(&state.db, "theme", "dark").unwrap();
+                let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+                let (tx, _rx) = mpsc::unbounded_channel();
+                // Hold the only worker so pending status is deterministic, without
+                // reaching across the core crate's private database lock.
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let holder = tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(15))
+                        .unwrap();
+                });
+                started_rx.await.unwrap();
 
-            let read_finished = std::cell::Cell::new(false);
-            let (read, (control, read_was_pending)) = tokio::join!(
-                biased;
-                async {
-                    let result = dispatch_async(
-                        &state,
-                        &owner,
-                        command,
-                        args,
-                        &tx,
-                    )
-                    .await;
-                    read_finished.set(true);
-                    result
-                },
-                async {
-                    let result = dispatch_async(
-                        &state,
-                        &owner,
-                        "plugin:app|version",
-                        json!({}),
-                        &tx,
-                    )
-                    .await;
-                    let read_was_pending = !read_finished.get();
-                    let _ = release_tx.send(());
-                    (result, read_was_pending)
-                },
-            );
+                let read_finished = std::cell::Cell::new(false);
+                let (read, (control, read_was_pending)) = tokio::join!(
+                    biased;
+                    async {
+                        let result = dispatch_async(
+                            &state,
+                            &owner,
+                            command,
+                            args,
+                            &tx,
+                        )
+                        .await;
+                        read_finished.set(true);
+                        result
+                    },
+                    async {
+                        let result = dispatch_async(
+                            &state,
+                            &owner,
+                            "plugin:app|version",
+                            json!({}),
+                            &tx,
+                        )
+                        .await;
+                        let read_was_pending = !read_finished.get();
+                        let _ = release_tx.send(());
+                        (result, read_was_pending)
+                    },
+                );
 
-            let released_by_control = holder.join().unwrap();
-            assert_eq!(read.unwrap(), expected);
-            assert_eq!(control.unwrap(), json!(env!("CARGO_PKG_VERSION")));
-            assert!(
-                read_was_pending,
-                "database read blocked the control command"
-            );
-            assert!(released_by_control, "database lock needed its watchdog");
-        }
+                holder.await.unwrap();
+                assert_eq!(read.unwrap(), expected);
+                assert_eq!(control.unwrap(), json!(env!("CARGO_PKG_VERSION")));
+                assert!(
+                    read_was_pending,
+                    "database read blocked the control command"
+                );
+            }
+        });
     }
 
     #[tokio::test(flavor = "current_thread")]
