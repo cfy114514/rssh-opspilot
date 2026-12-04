@@ -7,21 +7,21 @@
   import * as layout from "../stores/layout.svelte.ts";
   import * as theme from "../themes/store.svelte.ts";
   import { setupTouchScroll } from "../terminal/touch-scroll.ts";
+  import { createPlayback, type CastEvent } from "../terminal/playback.ts";
   import { t, errMsg } from "../i18n/index.svelte.ts";
 
   let containerEl: HTMLDivElement;
   let terminal: Terminal;
   let fitAddon: FitAddon;
 
-  let events = $state<[number, string, string][]>([]);
   let playing = $state(false);
-  let currentIdx = $state(0);
   let speed = $state(1);
   let totalDuration = $state(0);
   let elapsed = $state(0);
-  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let playback: ReturnType<typeof createPlayback> | undefined;
   let unsubscribeTheme: (() => void) | null = null;
   let unsubscribeFont: (() => void) | null = null;
+  let destroyed = false;
   let touchScrollCleanup: (() => void) | null = null;
 
   const fileName = $derived(app.editingId() ?? "");
@@ -52,17 +52,19 @@
       fitAddon?.fit();
     });
 
-    // Handle actual touch input on every host; mouse/wheel remain owned by xterm.
-    touchScrollCleanup = setupTouchScroll(containerEl, terminal);
+    // Mobile: one-finger drag scrolls the playback scrollback (xterm wires no
+    // touch scroll itself). Desktop uses the wheel, so gate on isMobile.
+    if (app.isMobile) touchScrollCleanup = setupTouchScroll(containerEl, terminal);
 
-    if (fileName) await loadCast(fileName);
     window.addEventListener("resize", handleResize);
+    if (fileName) await loadCast(fileName);
   });
 
   function handleResize() { fitAddon?.fit(); }
 
   onDestroy(() => {
-    stop();
+    destroyed = true;
+    playback?.dispose();
     unsubscribeTheme?.();
     unsubscribeFont?.();
     touchScrollCleanup?.();
@@ -73,6 +75,7 @@
   async function loadCast(name: string) {
     try {
       const content = await invoke<string>("read_recording", { name });
+      if (destroyed) return;
       const lines = content.trim().split("\n");
       if (lines.length < 2) return;
 
@@ -83,67 +86,44 @@
       }
 
       // Parse events
-      events = [];
+      const parsed: CastEvent[] = [];
       for (let i = 1; i < lines.length; i++) {
         try {
           const ev = JSON.parse(lines[i]);
-          if (Array.isArray(ev) && ev.length >= 3) {
-            events.push(ev as [number, string, string]);
+          if (Array.isArray(ev) && ev.length >= 3 && typeof ev[0] === "number"
+              && Number.isFinite(ev[0]) && ev[0] >= 0 && typeof ev[1] === "string" && typeof ev[2] === "string") {
+            parsed.push(ev as CastEvent);
           }
         } catch { /* skip malformed lines */ }
       }
-      totalDuration = events.length > 0 ? events[events.length - 1][0] : 0;
-    } catch (e: any) {
+      totalDuration = parsed.at(-1)?.[0] ?? 0;
+      playback?.dispose();
+      playback = createPlayback(parsed, {
+        write: (data, parsed) => terminal.write(data, parsed),
+        reset: () => terminal.reset(),
+        update: (_index, time, active) => { elapsed = time; playing = active; },
+      });
+    } catch (e: unknown) {
+      if (destroyed) return;
       terminal.write(`\x1b[31m${t("playback.load_failed", { error: errMsg(e) })}\x1b[0m\r\n`);
     }
   }
 
   function play() {
-    if (events.length === 0) return;
-    if (currentIdx >= events.length) {
-      currentIdx = 0;
-      terminal.reset();
-    }
-    playing = true;
-    scheduleNext();
-  }
-
-  function scheduleNext() {
-    if (!playing || currentIdx >= events.length) {
-      playing = false;
-      return;
-    }
-    const ev = events[currentIdx];
-    const prevTime = currentIdx > 0 ? events[currentIdx - 1][0] : 0;
-    const delay = ((ev[0] - prevTime) / speed) * 1000;
-
-    timerId = setTimeout(() => {
-      if (!playing) return;
-      terminal.write(ev[2]);
-      elapsed = ev[0];
-      currentIdx++;
-      scheduleNext();
-    }, Math.max(delay, 1));
+    playback?.play(speed);
   }
 
   function pause() {
-    playing = false;
-    if (timerId) { clearTimeout(timerId); timerId = null; }
+    playback?.pause();
   }
 
   function stop() {
-    pause();
-    currentIdx = 0;
-    elapsed = 0;
-    terminal?.reset();
+    playback?.stop();
   }
 
   function setSpeed(s: number) {
     speed = s;
-    if (playing) {
-      pause();
-      play();
-    }
+    if (playing) playback?.play(s);
   }
 </script>
 

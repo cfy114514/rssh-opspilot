@@ -7,6 +7,7 @@
 use std::io::SeekFrom;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -98,6 +99,19 @@ async fn wait_for_commit<'a>(
                 check_cancel(cancel)?;
             }
         }
+    }
+}
+
+/// Coalesce UI-only updates; phase transitions and byte boundaries are never delayed.
+struct ProgressCadence(Instant);
+
+impl ProgressCadence {
+    fn should_emit(&mut self, now: Instant, boundary: bool) -> bool {
+        if !boundary && now.duration_since(self.0) < Duration::from_millis(100) {
+            return false;
+        }
+        self.0 = now;
+        true
     }
 }
 
@@ -237,8 +251,11 @@ async fn run_transfer(
         .ok_or_else(|| failure("sftp_transfer_source_changed", source_path))?
         .size;
     progress(host, transfer_id, state, "verifying", 0, verify_total);
+    let mut cadence = ProgressCadence(Instant::now());
     let current_source = snapshot(source, source_path, &cancel, |n| {
-        progress(host, transfer_id, state, "verifying", n, verify_total);
+        if cadence.should_emit(Instant::now(), n == verify_total) {
+            progress(host, transfer_id, state, "verifying", n, verify_total);
+        }
     })
     .await?
     .ok_or_else(|| failure("sftp_transfer_source_changed", source_path))?;
@@ -301,19 +318,24 @@ async fn run_transfer(
             .checked_mul(2)
             .ok_or_else(|| failure("sftp_transfer_invalid_file", &part))?;
         progress(host, transfer_id, state, "verifying", 0, verification_total);
+        let mut cadence = ProgressCadence(Instant::now());
         let source_prefix = digest(source, source_path, offset, &cancel, |n| {
-            progress(host, transfer_id, state, "verifying", n, verification_total);
+            if cadence.should_emit(Instant::now(), n == offset) {
+                progress(host, transfer_id, state, "verifying", n, verification_total);
+            }
         })
         .await?;
         let partial_prefix = digest(receiver, &part, offset, &cancel, |n| {
-            progress(
-                host,
-                transfer_id,
-                state,
-                "verifying",
-                offset + n,
-                verification_total,
-            );
+            if cadence.should_emit(Instant::now(), n == offset) {
+                progress(
+                    host,
+                    transfer_id,
+                    state,
+                    "verifying",
+                    offset + n,
+                    verification_total,
+                );
+            }
         })
         .await?;
         if source_prefix != partial_prefix {
@@ -328,6 +350,7 @@ async fn run_transfer(
         input.seek(SeekFrom::Start(offset)).await?;
         output.seek(SeekFrom::Start(offset)).await?;
         let mut bytes = vec![0; 65536];
+        let mut cadence = ProgressCadence(Instant::now());
         while state.transferred < total {
             check_cancel(&cancel)?;
             let take = (total - state.transferred).min(bytes.len() as u64) as usize;
@@ -339,15 +362,21 @@ async fn run_transfer(
             // Progress is acknowledged bytes, never merely buffered writes.
             output.flush().await?;
             state.transferred += n as u64;
-            progress(host, transfer_id, state, "transferring", 0, 0);
+            let boundary = state.transferred == offset + n as u64 || state.transferred == total;
+            if cadence.should_emit(Instant::now(), boundary) {
+                progress(host, transfer_id, state, "transferring", 0, 0);
+            }
         }
         output.close().await?;
         input.close().await?;
     }
     check_cancel(&cancel)?;
     progress(host, transfer_id, state, "verifying", 0, total);
+    let mut cadence = ProgressCadence(Instant::now());
     let staged = snapshot(receiver, &part, &cancel, |n| {
-        progress(host, transfer_id, state, "verifying", n, total)
+        if cadence.should_emit(Instant::now(), n == total) {
+            progress(host, transfer_id, state, "verifying", n, total);
+        }
     })
     .await?
     .ok_or_else(|| failure("sftp_transfer_partial_changed", &part))?;
@@ -1580,6 +1609,17 @@ mod tests {
                 .unwrap()["transferred"],
             offset
         );
+        let total = content.len() as u64;
+        assert!(events
+            .iter()
+            .any(|e| e["phase"] == "transferring" && e["transferred"] == total));
+        assert!(events.iter().any(|e| e["phase"] == "verifying"
+            && e["verified"] == offset * 2
+            && e["verificationTotal"] == offset * 2));
+        assert!(events.iter().any(|e| e["phase"] == "verifying"
+            && e["verified"] == total
+            && e["verificationTotal"] == total));
+        assert_eq!(events.last().unwrap()["phase"], "committing");
         assert_eq!(std::fs::read(dest).unwrap(), content);
     }
 
@@ -1655,5 +1695,23 @@ mod tests {
             "sftp_transfer_backup_location_unknown"
         );
         assert_eq!(std::fs::read(backup).unwrap(), b"unrelated backup");
+    }
+}
+
+#[cfg(test)]
+mod progress_cadence_tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_chunk_bursts_but_emits_boundaries_without_delay() {
+        let start = Instant::now();
+        let mut cadence = ProgressCadence(start);
+        assert!(!cadence.should_emit(start + Duration::from_millis(1), false));
+        assert!(!cadence.should_emit(start + Duration::from_millis(99), false));
+        assert!(cadence.should_emit(start + Duration::from_millis(100), false));
+        assert!(!cadence.should_emit(start + Duration::from_millis(101), false));
+        assert!(cadence.should_emit(start + Duration::from_millis(102), true));
+        assert!(!cadence.should_emit(start + Duration::from_millis(200), false));
+        assert!(cadence.should_emit(start + Duration::from_millis(202), false));
     }
 }

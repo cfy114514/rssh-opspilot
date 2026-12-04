@@ -268,6 +268,14 @@ fn dispatch(
     tx: &mpsc::UnboundedSender<Message>,
 ) -> Result<Value, Value> {
     match cmd {
+        // ---- AI configuration reads ----
+        "ai_list_skills" => ok(crate::ai::skills::list_all(&state.db)),
+        "ai_get_skill" => ok(crate::ai::skills::get(
+            &state.db,
+            &arg::<String>(&args, "id")?,
+        )),
+        "ai_list_redact_rules" => ok(crate::ai::redact_rules::list(&state.db)),
+
         "automation_status" => ok(state.automation.status()),
         "automation_poll" => ok(state.automation.poll(
             owner,
@@ -755,6 +763,46 @@ async fn dispatch_async(
     tx: &mpsc::UnboundedSender<Message>,
 ) -> Result<Value, Value> {
     match cmd {
+        // DB contention, keychain access and filesystem/process queries must not
+        // block this server's single runtime thread. Keep this list explicit:
+        // transport opens/writes and lifecycle mutations must stay on their
+        // existing paths, including when a disconnected invoke is cancelled.
+        "list_profiles"
+        | "get_profile"
+        | "list_credentials"
+        | "list_groups"
+        | "list_forwards"
+        | "get_forward"
+        | "list_plugins"
+        | "get_setting"
+        | "command_block_list_redact_rules"
+        | "opspilot_feedback_stats"
+        | "opspilot_memory_stats"
+        | "get_sync_auto_pull_status"
+        | "list_highlights"
+        | "list_telnet_profiles"
+        | "list_serial_profiles"
+        | "get_serial_profile"
+        | "list_recordings"
+        | "read_recording"
+        | "cli_status"
+        | "refresh_shells"
+        | "ai_list_skills"
+        | "ai_get_skill"
+        | "ai_list_redact_rules" => {
+            let state = state.clone();
+            let owner = owner.clone();
+            let cmd = cmd.to_owned();
+            let tx = tx.clone();
+            tokio::task::spawn_blocking(move || dispatch(&state, &owner, &cmd, args, &tx))
+                .await
+                .map_err(|e| {
+                    err_value(AppError::other(
+                        "task_join_failed",
+                        json!({ "err": e.to_string() }),
+                    ))
+                })?
+        }
         "automation_start" => ok(rssh_core::automation::start_for_owner(
             state,
             owner,
@@ -1502,11 +1550,6 @@ async fn dispatch_async(
             Ok(Value::Null)
         }
         "ai_session_rebind_target" => ai_rebind(state, owner, args),
-        "ai_list_skills" => ok(crate::ai::skills::list_all(&state.db)),
-        "ai_get_skill" => ok(crate::ai::skills::get(
-            &state.db,
-            &arg::<String>(&args, "id")?,
-        )),
         "ai_save_skill" => ok(crate::ai::skills::save_user(
             &state.db,
             &crate::ai::skills::SkillRecord {
@@ -1521,7 +1564,6 @@ async fn dispatch_async(
             &state.db,
             &arg::<String>(&args, "id")?,
         )),
-        "ai_list_redact_rules" => ok(crate::ai::redact_rules::list(&state.db)),
         "ai_save_redact_rule" => ok(crate::ai::redact_rules::save(
             &state.db,
             &crate::ai::redact_rules::RedactRuleRecord {
@@ -2709,6 +2751,73 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_reads_leave_headless_control_commands_responsive() {
+        for (command, args, expected) in [
+            ("get_setting", json!({ "key": "theme" }), json!("dark")),
+            ("list_profiles", json!({}), json!([])),
+        ] {
+            let (state, _dir) = test_state();
+            crate::db::settings::set(&state.db, "theme", "dark").unwrap();
+            let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let db = state.db.clone();
+            let holder = std::thread::spawn(move || {
+                db.with_transaction(|_| {
+                    locked_tx.send(()).unwrap();
+                    // Watchdog only: the control command should release the lock.
+                    // A blocking runtime needs this escape hatch to fail, not hang.
+                    Ok(release_rx
+                        .recv_timeout(std::time::Duration::from_secs(1))
+                        .is_ok())
+                })
+                .unwrap()
+            });
+            locked_rx.recv().unwrap();
+
+            let read_finished = std::cell::Cell::new(false);
+            let (read, (control, read_was_pending)) = tokio::join!(
+                biased;
+                async {
+                    let result = dispatch_async(
+                        &state,
+                        &owner,
+                        command,
+                        args,
+                        &tx,
+                    )
+                    .await;
+                    read_finished.set(true);
+                    result
+                },
+                async {
+                    let result = dispatch_async(
+                        &state,
+                        &owner,
+                        "plugin:app|version",
+                        json!({}),
+                        &tx,
+                    )
+                    .await;
+                    let read_was_pending = !read_finished.get();
+                    let _ = release_tx.send(());
+                    (result, read_was_pending)
+                },
+            );
+
+            let released_by_control = holder.join().unwrap();
+            assert_eq!(read.unwrap(), expected);
+            assert_eq!(control.unwrap(), json!(env!("CARGO_PKG_VERSION")));
+            assert!(
+                read_was_pending,
+                "database read blocked the control command"
+            );
+            assert!(released_by_control, "database lock needed its watchdog");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
