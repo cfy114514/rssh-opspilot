@@ -448,7 +448,8 @@ mod tests {
         .unwrap();
         assert!(
             matches!(&resolved[0], super::super::ResolvedPath::Ready { relative_path, location }
-            if relative_path == "目录/a #%.txt" && location == &root.join("目录/a #%.txt").to_string_lossy())
+            if relative_path == "目录/a #%.txt"
+                && Path::new(location) == root.join("目录").join("a #%.txt"))
         );
         assert!(
             matches!(&resolved[1], super::super::ResolvedPath::Failed { relative_path, .. }

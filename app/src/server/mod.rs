@@ -3028,7 +3028,13 @@ mod tests {
         let initial = dispatch_async(&state, &owner, "ai_settings_get", json!({}), &tx)
             .await
             .unwrap();
-        assert_eq!(initial["system_prompt"], crate::ai::prompts::SYSTEM);
+        assert_eq!(
+            initial["system_prompt"]
+                .as_str()
+                .unwrap()
+                .replace("\r\n", "\n"),
+            crate::ai::prompts::SYSTEM.replace("\r\n", "\n"),
+        );
         let listed = dispatch_async(&state, &owner, "ai_list_skills", json!({}), &tx)
             .await
             .unwrap();
