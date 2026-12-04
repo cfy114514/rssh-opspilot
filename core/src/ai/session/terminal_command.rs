@@ -536,28 +536,20 @@ mod tests {
         lifecycle::close_ai_session(state, &session.tab_id, &owner, Some(&session.instance_id))
             .await
             .unwrap();
-        // Let the Telnet reader finish at TCP EOF before closing its handle.
-        // Closing while its blocking read is pending can reset a Windows
-        // loopback socket instead of giving the device a clean EOF.
-        device.shutdown().await.unwrap();
-        let closed = format!("telnet:close:{target}");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while events
-                .recv()
-                .await
-                .expect("terminal event channel closed")
-                .0
-                != closed
-            {}
-        })
+        // The approval actor has exited, so no command writes can follow
+        // this marker. TCP orders it after every write from the actor;
+        // any extra command bytes therefore displace the marker.
+        const MARKER: &[u8] = b"end of approval test";
+        telnet::telnet_write(state, target.clone(), MARKER.to_vec()).unwrap();
+        let mut remaining = [0; MARKER.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            device.read_exact(&mut remaining),
+        )
         .await
-        .expect("Telnet reader did not reach EOF");
+        .expect("device did not receive the marker")
+        .unwrap();
+        assert_eq!(&remaining, MARKER, "unexpected device bytes before marker");
         telnet::telnet_close(owner, state, target).unwrap();
-        let mut remaining = Vec::new();
-        device.read_to_end(&mut remaining).await.unwrap();
-        assert!(
-            remaining.is_empty(),
-            "unexpected device bytes {remaining:?}"
-        );
     }
 }
