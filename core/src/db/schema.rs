@@ -2136,7 +2136,7 @@ mod tests {
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 33);
+        assert_eq!(version, SCHEMA_VERSION);
         assert!(table_exists(&conn, "opspilot_sessions").unwrap());
         assert!(table_exists(&conn, "opspilot_events").unwrap());
         assert!(table_exists(&conn, "opspilot_memory_state").unwrap());
@@ -2205,7 +2205,7 @@ mod tests {
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 33);
+        assert_eq!(version, SCHEMA_VERSION);
         for table in [
             "ai_providers",
             "plugins",

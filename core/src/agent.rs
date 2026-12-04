@@ -58,6 +58,7 @@ pub struct OpenSessionResult {
     pub session_id: String,
     pub conversation_id: String,
     pub instance_id: String,
+    pub available_skills: Vec<crate::ai::skills::SkillSummary>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -402,6 +403,12 @@ fn session_info(
         #[cfg(any(windows, macos, linux, ohos))]
         SessionKind::Serial => ("serial", OwnedAiTarget::Serial),
         SessionKind::Telnet => ("telnet", OwnedAiTarget::Telnet),
+        SessionKind::Ssm => {
+            if !locked(&state.ssm_sessions)?.contains_key(id) {
+                return Err(error("agent_session_unavailable"));
+            }
+            ("ssm", OwnedAiTarget::Ssm)
+        }
         _ => return Ok(None),
     };
     let (mut shell, mut source) = crate::ai::commands::target_shell_default(&target);
@@ -649,9 +656,10 @@ pub async fn accept_session(
         "local" => crate::ai::commands::AiTarget::Local(request.session_id.clone()),
         "serial" => crate::ai::commands::AiTarget::Serial(request.session_id.clone()),
         "telnet" => crate::ai::commands::AiTarget::Telnet(request.session_id.clone()),
+        "ssm" => crate::ai::commands::AiTarget::Ssm(request.session_id.clone()),
         _ => return Err(error("agent_session_unsupported")),
     };
-    let info = match crate::ai::commands::ai_mcp_session_start_impl(
+    let (info, available_skills) = match crate::ai::commands::ai_mcp_session_start_impl(
         state,
         host,
         owner.clone(),
@@ -701,6 +709,7 @@ pub async fn accept_session(
                         session_id: request.session_id,
                         conversation_id: info.conversation_id.clone(),
                         instance_id: info.instance_id.clone(),
+                        available_skills,
                     },
                     shutdown,
                 });
@@ -802,12 +811,6 @@ pub async fn run_mcp_command(
     token: &str,
     input: RunCommandInput,
 ) -> AppResult<CommandResult> {
-    if input.cmd.len() > MAX_COMMAND_BYTES
-        || input.explain.len() > 4096
-        || input.side_effect.len() > 4096
-    {
-        return Err(error("agent_invalid_command"));
-    }
     let command = crate::ai::tools::RunCommandInput {
         cmd: input.cmd,
         explain: input.explain,
@@ -857,13 +860,21 @@ pub async fn download_mcp_file(
     })
 }
 
-async fn call_mcp_tool(
+pub async fn call_mcp_tool(
     state: &AppState,
     owner: &SessionOwner,
     token: &str,
     session_id: &str,
     input: ExternalToolInput,
 ) -> AppResult<ExternalToolResult> {
+    if let ExternalToolInput::RunCommand(command) = &input {
+        if command.cmd.len() > MAX_COMMAND_BYTES
+            || command.explain.len() > 4096
+            || command.side_effect.len() > 4096
+        {
+            return Err(error("agent_invalid_command"));
+        }
+    }
     let (id, tab_id, instance_id, mut receiver) = {
         let registry = locked(&state.lifecycle_sessions)?;
         let mut inner = locked(&state.agent_bridge.inner)?;
@@ -985,6 +996,8 @@ mod tests {
             let target = host.clone();
             let sink: Sink = Arc::new(move |event, payload| target.emit(event, payload).is_ok());
             let owner = SessionOwner::Headless(uuid::Uuid::new_v4());
+            let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+            crate::db::settings::set(&host.state().db, "local_shell", shell).unwrap();
             let id = crate::commands::pty::pty_spawn(
                 host.clone(),
                 owner.clone(),
@@ -1051,7 +1064,8 @@ mod tests {
                 request = self.event("agent:session_requested:") => request,
             };
             let id = request["id"].as_str().unwrap();
-            let info = accept_session(host.state(), host.clone(), &owner, id, None)
+            let shell = cfg!(windows).then_some(ShellKind::Cmd);
+            let info = accept_session(host.state(), host.clone(), &owner, id, shell)
                 .await
                 .unwrap();
             assert!(
@@ -1241,7 +1255,15 @@ mod tests {
         let opened = fixture.open().await;
         let host = fixture.host.clone();
         let owner = fixture.owner.clone();
-        let input = fixture.input();
+        let mut input = fixture.input();
+        // Build the value in the shell so the redaction assertion examines
+        // actual output independently of the command recorded in the audit.
+        input.cmd = if cfg!(windows) {
+            "echo private^-value&&echo sample"
+        } else {
+            "printf 'private-%s\\n' value && echo sample"
+        }
+        .into();
         let running = run_mcp_command(host.state(), &owner, "test-token", input.clone());
         tokio::pin!(running);
         let proposal = tokio::select! { _ = &mut running => panic!("must wait for shared AI approval"), proposal = fixture.event("ai:command_proposed:") => proposal };
@@ -1266,21 +1288,21 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(busy_download.code(), "agent_session_busy");
-        commands::ai_command_result_impl(
+        commands::ai_terminal_command(
+            owner.clone(),
             host.state(),
-            &fixture.info.tab_id,
-            &owner,
+            fixture.info.tab_id.clone(),
+            opened.instance_id.clone(),
             command_id.into(),
-            0,
-            "private-value\nsample\n".into(),
-            false,
-            false,
-            Some(&opened.instance_id),
+            fixture.info.session_id.clone(),
+            crate::ai::session::TerminalCommandAction::Approve {
+                bracketed_paste: false,
+            },
         )
         .await
         .unwrap();
         let result = running.await.unwrap();
-        assert_eq!(result.command.output, "[hidden]\nsample\n");
+        assert_eq!(result.command.output, "[hidden]\nsample");
         assert!(locked(&host.state().agent_bridge.inner)
             .unwrap()
             .commands

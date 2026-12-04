@@ -1,3 +1,5 @@
+use super::run_data_dir_task;
+use crate::db::snippet;
 use crate::error::{AppError, AppResult};
 use crate::models::{HighlightRule, Snippet};
 use crate::state::AppState;
@@ -42,12 +44,24 @@ pub fn update_highlight(
     crate::db::highlight::update(&state.db, &old_keyword, &rule)
 }
 
-pub fn load_snippets(state: &AppState) -> Result<Vec<Snippet>, AppError> {
-    crate::db::snippet::load(&state.data_dir)
+pub async fn load_snippets(state: &AppState) -> AppResult<Vec<Snippet>> {
+    run_data_dir_task(state, snippet::load).await?
 }
 
-pub fn save_snippets(state: &AppState, snippets: Vec<Snippet>) -> Result<(), AppError> {
-    crate::db::snippet::save(&state.data_dir, &snippets)
+pub async fn save_snippets(state: &AppState, snippets: Vec<Snippet>) -> AppResult<()> {
+    run_data_dir_task(state, move |dir| snippet::save(dir, &snippets)).await?
+}
+
+pub async fn update_snippet(
+    state: &AppState,
+    index: Option<usize>,
+    previous: Option<Snippet>,
+    snippet: Option<Snippet>,
+) -> AppResult<Vec<Snippet>> {
+    run_data_dir_task(state, move |dir| {
+        snippet::update(dir, index, previous, snippet)
+    })
+    .await?
 }
 
 pub fn reset_highlights(state: &AppState) -> Result<(), AppError> {

@@ -1,12 +1,6 @@
-//! AI 排障会话 actor。
-//!
-//! 重设计（2026-04-26）：命令不在后端执行。后端职责：
-//! 1. 收 LLM / MCP 工具调用 → 生成 sentinel uuid → emit 给前端
-//! 2. 前端把 `cmd; echo "<sentinel>:$?"` 粘到 active terminal 自动回车
-//! 3. 前端监听 PTY 数据流找 sentinel → 提取 output + exit code → invoke ai_command_result
-//! 4. 后端收 result → 脱敏 + 截断 + 入审计 → 返回给 LLM / MCP 调用方
-//!
-//! 这样命令在用户的交互终端里完整可见，没有任何后端注入或 byte 监控。
+//! AI conversation actor. The frontend approves the pending card and reports
+//! terminal modes. Core writes the approved command to its existing shell,
+//! collects the transport's output and records the redacted result.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,14 +18,19 @@ use super::llm::{ChatDelta, ChatMessage, ChatRequest, DeltaSink, LlmClient, Tool
 use super::sanitize::{self, Blacklist, RedactRule};
 use super::skills::SkillRecord;
 use super::tools::{
-    self, AnalyzeLocallyInput, DownloadFileInput, LoadSkillInput, RunCommandInput, WebFetchInput,
-    WebSearchInput,
+    self, AnalyzeLocallyInput, DownloadFileInput, LoadSkillInput, MatchFileInput, PatchFileInput,
+    RunCommandInput, WebFetchInput, WebSearchInput,
 };
 use super::web_fetch::WebPage;
 use super::web_search::WebSearchResponse;
 
 mod download;
 mod file_ops;
+mod terminal_command;
+
+pub use terminal_command::TerminalCommandAction;
+pub(crate) use terminal_command::TerminalCommands;
+use terminal_command::TerminalProposal;
 
 use file_ops::RemoteCapabilities;
 
@@ -69,6 +68,9 @@ pub struct RunCommandResult {
 pub enum ExternalToolInput {
     RunCommand(RunCommandInput),
     DownloadFile(DownloadFileInput),
+    LoadSkill(LoadSkillInput),
+    MatchFile(MatchFileInput),
+    PatchFile(PatchFileInput),
 }
 
 #[derive(Debug, Serialize)]
@@ -76,6 +78,7 @@ pub enum ExternalToolInput {
 pub enum ExternalToolResult {
     RunCommand(RunCommandResult),
     DownloadFile(DownloadFileResult),
+    Tool { ok: bool, content: String },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -87,7 +90,7 @@ pub struct DownloadFileResult {
     pub message: String,
 }
 
-/// 工具命令在前端 PTY 跑完后的两种结果。file_ops 子模块的 `run_file_op` 也用它。
+/// 工具命令完成或拒绝后的结果。file_ops 子模块的 `run_file_op` 也用它。
 #[derive(Debug)]
 pub(in crate::ai::session) enum CommandOutcome {
     Result {
@@ -191,7 +194,13 @@ pub enum UserAction {
         reason: String,
         ack: Option<oneshot::Sender<AppResult<()>>>,
     },
-    /// 前端把命令在终端里跑完后回报结果。output 是脱敏前的原始文本。
+    /// Approval for tools that perform their own work (download, web and analysis).
+    ApproveTool {
+        command_id: String,
+        ack: Option<oneshot::Sender<AppResult<()>>>,
+    },
+    /// A test driver can supply a synthetic outcome directly to the actor.
+    #[cfg(test)]
     CommandResult {
         command_id: String,
         exit_code: i32,
@@ -249,6 +258,8 @@ impl std::fmt::Debug for UserAction {
             UserAction::RejectCommand { command_id, .. } => {
                 write!(f, "RejectCommand({command_id})")
             }
+            UserAction::ApproveTool { command_id, .. } => write!(f, "ApproveTool({command_id})"),
+            #[cfg(test)]
             UserAction::CommandResult {
                 command_id,
                 exit_code,
@@ -287,6 +298,7 @@ pub struct DiagnoseSession {
     pub source: SessionSource,
     pub shell: watch::Receiver<super::shell::ShellKind>,
     pub action_tx: mpsc::UnboundedSender<UserAction>,
+    pub(crate) terminal_commands: TerminalCommands,
     pub audit: Arc<Mutex<AuditLog>>,
     /// 流式响应的取消句柄。actor 在 chat() 前把 Notify 装进 slot，chat 完成/取消后清空。
     /// commands 层从 slot 取 Notify 调 notify_one() —— 没在 chat 时 slot 为 None，发了也无副作用。
@@ -417,11 +429,12 @@ impl PendingSession {
     pub fn launch(self, instance_id: uuid::Uuid) -> DiagnoseSession {
         let PendingSession {
             mut session,
-            actor,
+            mut actor,
             shutdown_rx,
             actor_done_tx,
         } = self;
         session.instance_id = instance_id;
+        actor.instance_id = instance_id;
         session.actor_task = Some(tokio::spawn(async move {
             actor.run(shutdown_rx).await;
             actor_done_tx.send_replace(true);
@@ -443,6 +456,7 @@ impl PendingSession {
 pub fn start(mut cfg: SessionConfig, app: crate::emitter::Host) -> AppResult<PendingSession> {
     let (action_tx, action_rx) = mpsc::unbounded_channel();
     let initial_audit = std::mem::take(&mut cfg.initial_audit);
+    let terminal_commands = TerminalCommands::default();
     let audit = Arc::new(Mutex::new(initial_audit));
     if let Ok(mut g) = audit.lock() {
         g.push(AuditKind::SessionStarted {
@@ -468,6 +482,7 @@ pub fn start(mut cfg: SessionConfig, app: crate::emitter::Host) -> AppResult<Pen
         source: cfg.driver.source(),
         shell,
         action_tx,
+        terminal_commands: terminal_commands.clone(),
         audit: audit.clone(),
         cancel_slot: cancel_slot.clone(),
         shutdown_tx,
@@ -480,13 +495,16 @@ pub fn start(mut cfg: SessionConfig, app: crate::emitter::Host) -> AppResult<Pen
 
     let initial_history = std::mem::take(&mut cfg.initial_history);
     let actor = Actor {
+        instance_id: uuid::Uuid::nil(),
         cfg,
         history: initial_history,
         action_rx,
+        terminal_commands,
         audit,
         app,
         cancel_slot,
         remote_caps: None,
+        active_file_card: None,
         terminal_mutations,
         context_epoch: 0,
         shell_tx,
@@ -501,12 +519,14 @@ pub fn start(mut cfg: SessionConfig, app: crate::emitter::Host) -> AppResult<Pen
 }
 
 pub(in crate::ai::session) struct Actor {
+    instance_id: uuid::Uuid,
     /// pub(in crate::ai::session) 给 `file_ops` 子模块的 `impl Actor` 访问 cfg.redact_rules / cfg.max_output_bytes
     pub(in crate::ai::session) cfg: SessionConfig,
     shell_tx: watch::Sender<super::shell::ShellKind>,
     /// pub(in crate::ai::session) 给 file_ops handlers push ToolResult
     pub(in crate::ai::session) history: Vec<ChatMessage>,
     action_rx: mpsc::UnboundedReceiver<UserAction>,
+    terminal_commands: TerminalCommands,
     audit: Arc<Mutex<AuditLog>>,
     app: crate::emitter::Host,
     cancel_slot: Arc<Mutex<Option<Arc<Notify>>>>,
@@ -514,6 +534,9 @@ pub(in crate::ai::session) struct Actor {
     /// None = 还没探测；Some = 已探测，结果有效到 session 结束。
     /// pub(in crate::ai::session) 给 `file_ops::Actor::ensure_remote_caps` 读写。
     pub(in crate::ai::session) remote_caps: Option<RemoteCapabilities>,
+    /// File tools have one or more approval cards distinct from the MCP request.
+    /// Retain the current card while awaiting it so cancellation closes the UI.
+    active_file_card: Option<String>,
     terminal_mutations: Arc<Mutex<Vec<AiTerminalMutation>>>,
     /// Monotonic UI/history generation. Event delivery and invoke replies use
     /// different async paths, so ordering alone cannot fence pre-clear events.
@@ -609,14 +632,23 @@ impl Actor {
                                 ExternalToolInput::DownloadFile(input) => self
                                     .execute_download_file(tool_id.clone(), input)
                                     .await.map(ExternalToolResult::DownloadFile),
+                                ExternalToolInput::LoadSkill(input) => self
+                                    .execute_external_tool(tool_id.clone(), tools::TOOL_LOAD_SKILL, json!(input))
+                                    .await,
+                                ExternalToolInput::MatchFile(input) => self
+                                    .execute_external_tool(tool_id.clone(), tools::TOOL_MATCH_FILE, json!(input))
+                                    .await,
+                                ExternalToolInput::PatchFile(input) => self
+                                    .execute_external_tool(tool_id.clone(), tools::TOOL_PATCH_FILE, json!(input))
+                                    .await,
                             }
                         } => result,
                         _ = reply.closed() => {
-                            self.record_rejection(&tool_id, "MCP request cancelled");
+                            self.reject_external_tool(&tool_id, "MCP request cancelled");
                             Err(AppError::other("ai_command_cancelled", json!({})))
                         }
                         _ = wait_for_shutdown(&mut shutdown_rx) => {
-                            self.record_rejection(&tool_id, "Session closed");
+                            self.reject_external_tool(&tool_id, "Session closed");
                             Err(AppError::other("ai_session_stopped", json!({})))
                         }
                     };
@@ -666,9 +698,11 @@ impl Actor {
                     ack,
                 } => self.rollback_context(user_message_index, &expected_user_messages, ack),
                 // RebindTarget 由 recv_action 透明吞掉，这里不会落到。
+                #[cfg(test)]
                 UserAction::CommandResult {
                     command_id, ack, ..
-                }
+                } => Self::reject_tool_action(ack, &command_id),
+                UserAction::ApproveTool { command_id, ack }
                 | UserAction::RejectCommand {
                     command_id, ack, ..
                 } => {
@@ -728,9 +762,11 @@ impl Actor {
                     expected_user_messages,
                     ack,
                 }) => self.rollback_context(user_message_index, &expected_user_messages, ack),
+                #[cfg(test)]
                 Ok(UserAction::CommandResult {
                     command_id, ack, ..
-                })
+                }) => Self::reject_tool_action(ack, &command_id),
+                Ok(UserAction::ApproveTool { command_id, ack })
                 | Ok(UserAction::RejectCommand {
                     command_id, ack, ..
                 }) => Self::reject_tool_action(ack, &command_id),
@@ -978,6 +1014,7 @@ impl Actor {
             let tab_id = self.cfg.tab_id.clone();
             let sink_msg_id = msg_id.clone();
             let context_epoch = self.context_epoch;
+            let instance_id = self.instance_id;
             // captured：sink 边 emit 边累积文本副本。取消时 chat() future 被 drop，
             // 内部的 text_out 跟着没了，但 captured 还在——拿它写一条 partial assistant
             // 进 history，否则下次发消息时 LLM 看到 [user, user] 序列会报 400（Anthropic 严格）。
@@ -992,6 +1029,7 @@ impl Actor {
                         &format!("ai:assistant_delta:{tab_id}"),
                         json!({
                             "id": sink_msg_id,
+                            "instance_id": instance_id,
                             "text": t,
                             "context_epoch": context_epoch,
                         }),
@@ -1223,6 +1261,38 @@ impl Actor {
         }
     }
 
+    /// MCP shares the same capability checks, approval steps and result format
+    /// as the built-in AI. Preserve textual errors as failed tool results.
+    async fn execute_external_tool(
+        &mut self,
+        id: String,
+        name: &str,
+        input: serde_json::Value,
+    ) -> AppResult<ExternalToolResult> {
+        let message = self
+            .handle_tool_call(ToolCall {
+                id,
+                name: name.into(),
+                input,
+            })
+            .await?;
+        let ChatMessage::ToolResult {
+            content, is_error, ..
+        } = message
+        else {
+            unreachable!("tool handlers return tool results");
+        };
+        Ok(ExternalToolResult::Tool {
+            ok: !is_error,
+            content,
+        })
+    }
+
+    fn reject_external_tool(&mut self, tool_id: &str, reason: &str) {
+        let card_id = self.active_file_card.take();
+        self.record_rejection(card_id.as_deref().unwrap_or(tool_id), reason);
+    }
+
     fn finish_web_tool_card(
         &self,
         id: &str,
@@ -1396,16 +1466,35 @@ impl Actor {
         ))
     }
 
-    /// 等待前端汇报命令结果或拒绝。
-    ///
-    /// 命令的 emit 由调用方做（不同工具走不同事件：`internal_command` 不弹审批，
-    /// `command_proposed` 弹审批）。本函数只负责等结果回报。
-    ///
-    /// `pub(in crate::ai::session)` 给 `file_ops` 子模块的 `ensure_remote_caps` / `run_file_op` 共用。
-    /// `execute_run_command` 用自己的 loop（要做不同的 audit/emit）—— 没复用这里。
-    pub(in crate::ai::session) async fn wait_command_outcome(
+    async fn wait_command_outcome(
         &mut self,
         card_id: &str,
+    ) -> AppResult<(CommandOutcome, Option<oneshot::Sender<AppResult<()>>>)> {
+        self.wait_card_action(card_id, true).await
+    }
+
+    async fn wait_terminal_outcome(
+        &mut self,
+        card_id: &str,
+        proposal: &mut TerminalProposal,
+        full_command: &str,
+        sentinel: &str,
+        timeout_s: u32,
+    ) -> AppResult<(CommandOutcome, Option<oneshot::Sender<AppResult<()>>>)> {
+        let host = self.app.clone();
+        let result = tokio::select! {
+            biased;
+            action = self.wait_card_action(card_id, false) => action,
+            outcome = proposal.execute(&host, full_command, sentinel, timeout_s) => Ok((outcome, None)),
+        };
+        proposal.processed = result.is_ok();
+        result
+    }
+
+    async fn wait_card_action(
+        &mut self,
+        card_id: &str,
+        allow_tool_approval: bool,
     ) -> AppResult<(CommandOutcome, Option<oneshot::Sender<AppResult<()>>>)> {
         loop {
             let action = match self.recv_action().await {
@@ -1413,6 +1502,20 @@ impl Actor {
                 None => return Err(AppError::other("session_channel_closed", json!({}))),
             };
             match action {
+                UserAction::ApproveTool { command_id, ack }
+                    if allow_tool_approval && command_id == card_id =>
+                {
+                    return Ok((
+                        CommandOutcome::Result {
+                            exit_code: 0,
+                            output: String::new(),
+                            timed_out: false,
+                            early_terminated: false,
+                        },
+                        ack,
+                    ))
+                }
+                #[cfg(test)]
                 UserAction::CommandResult {
                     command_id: received_id,
                     exit_code,
@@ -1438,10 +1541,13 @@ impl Actor {
                 } if received_id == card_id => {
                     return Ok((CommandOutcome::Rejected { reason }, ack));
                 }
+                #[cfg(test)]
                 UserAction::CommandResult {
+                    command_id, ack, ..
+                } => Self::reject_tool_action(ack, &command_id),
+                UserAction::ApproveTool {
                     command_id: received_id,
                     ack,
-                    ..
                 }
                 | UserAction::RejectCommand {
                     command_id: received_id,
@@ -1515,9 +1621,10 @@ impl Actor {
     /// on patch_file sub-cards). Centralising it here means no caller can
     /// forget. `id` is the proposal/card id, not the tool_call id.
     pub(in crate::ai::session) fn record_rejection(&self, id: &str, reason: &str) {
+        let reason = sanitize::redact(reason, &self.cfg.redact_rules);
         self.audit_push(AuditKind::CommandRejected {
             id: id.to_string(),
-            reason: reason.to_string(),
+            reason: reason.clone(),
         });
         self.emit("command_rejected", json!({ "id": id, "reason": reason }));
     }
@@ -2027,6 +2134,9 @@ impl Actor {
         // 不拆分 approve/run 两段——审计要看完整决策时序，单一数即可。
         let started_at = std::time::Instant::now();
 
+        let mut proposal =
+            self.terminal_commands
+                .propose(&cmd_id, &self.cfg.target_id, &self.app)?;
         self.emit(
             "command_proposed",
             json!({
@@ -2036,6 +2146,7 @@ impl Actor {
                 "explain": input.explain,
                 "side_effect": input.side_effect,
                 "kind": "run_command",
+                "target_session_id": self.cfg.target_id,
                 "execution": {
                     "full_cmd": full_cmd,
                     "sentinel": sentinel,
@@ -2044,153 +2155,69 @@ impl Actor {
             }),
         );
 
-        loop {
-            let action = match self.recv_action().await {
-                Some(a) => a,
-                None => return Err(AppError::other("session_channel_closed", json!({}))),
-            };
-            match action {
-                UserAction::RejectCommand {
-                    command_id,
-                    reason,
-                    ack,
-                } if command_id == cmd_id => {
-                    self.record_rejection(&cmd_id, &reason);
-                    Self::complete_action(ack, Ok(()));
-                    return Ok(RunCommandResult {
-                        id: cmd_id,
-                        exit_code: None,
-                        output: String::new(),
-                        timed_out: false,
-                        early_terminated: false,
-                        rejected: Some(sanitize::redact(&reason, &self.cfg.redact_rules)),
-                        original_bytes: 0,
-                        truncated_bytes: 0,
-                    });
-                }
-                UserAction::CommandResult {
-                    command_id,
+        let (outcome, ack) = self
+            .wait_terminal_outcome(&cmd_id, &mut proposal, &full_cmd, &sentinel, timeout_s)
+            .await?;
+        match outcome {
+            CommandOutcome::Rejected { reason } => {
+                self.record_rejection(&cmd_id, &reason);
+                Self::complete_action(ack, Ok(()));
+                return Ok(RunCommandResult {
+                    id: cmd_id,
+                    exit_code: None,
+                    output: String::new(),
+                    timed_out: false,
+                    early_terminated: false,
+                    rejected: Some(sanitize::redact(&reason, &self.cfg.redact_rules)),
+                    original_bytes: 0,
+                    truncated_bytes: 0,
+                });
+            }
+            CommandOutcome::Result {
+                output,
+                exit_code,
+                timed_out,
+                early_terminated,
+            } => {
+                let redacted = sanitize::redact(&output, &self.cfg.redact_rules);
+                let trunc = sanitize::truncate(&redacted, self.cfg.max_output_bytes);
+
+                self.emit(
+                    "command_completed",
+                    json!({
+                        "id": cmd_id,
+                        "exit_code": exit_code,
+                        "timed_out": timed_out,
+                        "early_terminated": early_terminated,
+                        "output": trunc.text,
+                        "original_bytes": trunc.original_bytes,
+                        "truncated_bytes": trunc.truncated_bytes,
+                        "duration_ms": started_at.elapsed().as_millis() as u64,
+                    }),
+                );
+
+                self.audit_push(AuditKind::CommandExecuted {
+                    id: cmd_id.clone(),
                     exit_code,
-                    output,
+                    output_redacted: trunc.text.clone(),
+                    original_bytes: trunc.original_bytes,
+                    truncated_bytes: trunc.truncated_bytes,
+                    duration_ms: started_at.elapsed().as_millis() as u64,
+                });
+                // Processing ack: the canonical terminal mutation and
+                // audit entry exist before the invoke resolves.
+                Self::complete_action(ack, Ok(()));
+
+                return Ok(RunCommandResult {
+                    id: cmd_id,
+                    exit_code: Some(exit_code),
+                    output: trunc.text,
                     timed_out,
                     early_terminated,
-                    ack,
-                } if command_id == cmd_id => {
-                    let redacted = sanitize::redact(&output, &self.cfg.redact_rules);
-                    let trunc = sanitize::truncate(&redacted, self.cfg.max_output_bytes);
-
-                    self.emit(
-                        "command_completed",
-                        json!({
-                            "id": cmd_id,
-                            "exit_code": exit_code,
-                            "timed_out": timed_out,
-                            "early_terminated": early_terminated,
-                            "output": trunc.text,
-                            "original_bytes": trunc.original_bytes,
-                            "truncated_bytes": trunc.truncated_bytes,
-                            "duration_ms": started_at.elapsed().as_millis() as u64,
-                        }),
-                    );
-
-                    self.audit_push(AuditKind::CommandExecuted {
-                        id: cmd_id.clone(),
-                        exit_code,
-                        output_redacted: trunc.text.clone(),
-                        original_bytes: trunc.original_bytes,
-                        truncated_bytes: trunc.truncated_bytes,
-                        duration_ms: started_at.elapsed().as_millis() as u64,
-                    });
-                    // Processing ack: the canonical terminal mutation and
-                    // audit entry exist before the invoke resolves.
-                    Self::complete_action(ack, Ok(()));
-
-                    return Ok(RunCommandResult {
-                        id: cmd_id,
-                        exit_code: Some(exit_code),
-                        output: trunc.text,
-                        timed_out,
-                        early_terminated,
-                        rejected: None,
-                        original_bytes: trunc.original_bytes,
-                        truncated_bytes: trunc.truncated_bytes,
-                    });
-                }
-                UserAction::CommandResult {
-                    command_id, ack, ..
-                }
-                | UserAction::RejectCommand {
-                    command_id, ack, ..
-                } => {
-                    Self::reject_tool_action(ack, &command_id);
-                    continue;
-                }
-                // 命令审批期间不能接受新消息：tool_use 必须有对应 tool_result 才能再开下一轮 user。
-                // 之前 _ => continue 把 Message 默默吞掉——用户敲完字消息消失，没有任何反馈。
-                // 现在显式 audit + emit ai:error，让用户知道"先决定命令再发消息"。
-                UserAction::SetShell { ack, .. } => {
-                    let _ = ack.send(Err(AppError::other("ai_shell_change_busy", json!({}))));
-                }
-                UserAction::Message { text, ack } => {
-                    // 不要把用户原文裸塞进 audit——可能含 secret/PII（用户复制粘贴
-                    // 时随手带的）。audit log 可能离开本机（用户分享给开发者排错），
-                    // 走跟 history/command_output 同一套 redact 规则，至少把已知模式
-                    // 的敏感串脱掉。
-                    let redacted = sanitize::redact(&text, &self.cfg.redact_rules);
-                    self.audit_push(AuditKind::Note {
-                        message: format!(
-                            "user message dropped during command approval (pending tool_call {}): {redacted}",
-                            cmd_id
-                        ),
-                    });
-                    self.emit(
-                        "error",
-                        json!({
-                            "message": "Cannot send a new message while a command is pending approval. Approve or reject the command first.",
-                        }),
-                    );
-                    Self::reject_pending_action(ack, "message", &cmd_id);
-                    continue;
-                }
-                UserAction::ClearContext { ack } => {
-                    // 命令审批期间 history 含未配对的 tool_use，清空会让下一轮 400。
-                    // 拒绝并提示——同 Message 处理模式，给反馈而非静默丢弃。
-                    self.audit_push(AuditKind::Note {
-                        message: format!(
-                            "clear context dropped during command approval (pending tool_call {})",
-                            cmd_id
-                        ),
-                    });
-                    self.emit(
-                        "error",
-                        json!({
-                            "message": "Cannot clear context while a command is pending approval. Approve or reject the command first.",
-                        }),
-                    );
-                    Self::reject_pending_action(ack, "clear_context", &cmd_id);
-                    continue;
-                }
-                UserAction::ExternalTool { reply, .. } => {
-                    let _ = reply.send(Err(AppError::other("ai_command_busy", json!({}))));
-                }
-                UserAction::RollbackContext { ack, .. } => {
-                    self.audit_push(AuditKind::Note {
-                        message: format!(
-                            "context rollback dropped during command approval (pending tool_call {})",
-                            cmd_id
-                        ),
-                    });
-                    self.emit(
-                        "error",
-                        json!({
-                            "message": "Cannot roll back context while a command is pending approval. Approve or reject the command first.",
-                        }),
-                    );
-                    Self::reject_pending_action(ack, "rollback_context", &cmd_id);
-                    continue;
-                }
-                // 落到这里的只剩 stale RejectCommand/CommandResult（id 不匹配），静默丢即可。
-                _ => continue,
+                    rejected: None,
+                    original_bytes: trunc.original_bytes,
+                    truncated_bytes: trunc.truncated_bytes,
+                });
             }
         }
     }
@@ -2201,19 +2228,21 @@ impl Actor {
     /// commits to history once per turn so tool_use/tool_result pairing is
     /// preserved even when a handler bails out mid-way.
     ///
-    /// `pre_redacted: true` because errors are rssh-generated strings (no
-    /// sensitive remote content) and double-redacting them is wasted work.
+    /// Errors may contain target output or user rejection text. Redact before
+    /// returning them to either a model or an external agent, and mark the
+    /// result to avoid a second pass.
     pub(in crate::ai::session) fn make_tool_error(
         &self,
         tool_call_id: &str,
         msg: &str,
     ) -> ChatMessage {
+        let msg = sanitize::redact(msg, &self.cfg.redact_rules);
         self.audit_push(AuditKind::Note {
             message: format!("[tool_error {tool_call_id}] {msg}"),
         });
         ChatMessage::ToolResult {
             tool_call_id: tool_call_id.to_string(),
-            content: msg.to_string(),
+            content: msg,
             is_error: true,
             pre_redacted: true,
         }
@@ -2307,10 +2336,12 @@ impl Actor {
         match payload.as_object_mut() {
             Some(object) => {
                 object.insert("context_epoch".into(), json!(self.context_epoch));
+                object.insert("instance_id".into(), json!(self.instance_id));
             }
             None => {
                 payload = json!({
                     "value": payload,
+                    "instance_id": self.instance_id,
                     "context_epoch": self.context_epoch,
                 });
             }
@@ -2579,6 +2610,115 @@ mod tests {
     fn mcp_session() -> (DiagnoseSession, TestEvents, Arc<crate::db::Db>) {
         let (pending, events, db) = pending_mcp_session();
         (pending.launch(uuid::Uuid::new_v4()), events, db)
+    }
+
+    fn request_tool(
+        session: &DiagnoseSession,
+        id: &str,
+        input: ExternalToolInput,
+    ) -> oneshot::Receiver<AppResult<ExternalToolResult>> {
+        let (reply, rx) = oneshot::channel();
+        session
+            .action_tx
+            .send(UserAction::ExternalTool {
+                tool_id: id.into(),
+                input,
+                reply,
+            })
+            .unwrap();
+        rx
+    }
+
+    async fn tool_result(
+        reply: oneshot::Receiver<AppResult<ExternalToolResult>>,
+    ) -> (bool, String) {
+        let ExternalToolResult::Tool { ok, content } =
+            tokio::time::timeout(std::time::Duration::from_secs(3), reply)
+                .await
+                .expect("external tool must finish")
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected shared tool result");
+        };
+        (ok, content)
+    }
+
+    fn match_input(path: &std::path::Path) -> ExternalToolInput {
+        ExternalToolInput::MatchFile(MatchFileInput {
+            path: path.to_string_lossy().into_owned(),
+            find: "old".into(),
+            before: Some(80),
+            after: Some(80),
+        })
+    }
+
+    fn patch_input(path: &std::path::Path, expected_count: u32) -> ExternalToolInput {
+        ExternalToolInput::PatchFile(PatchFileInput {
+            path: path.to_string_lossy().into_owned(),
+            find: "old".into(),
+            replace: "new".into(),
+            expected_count,
+        })
+    }
+
+    #[tokio::test]
+    async fn mcp_file_tools_reject_raw_devices_before_any_terminal_command() {
+        for shell in [
+            super::super::shell::ShellKind::Serial,
+            super::super::shell::ShellKind::Telnet,
+        ] {
+            let (mut pending, mut events, _) = pending_mcp_session();
+            pending.actor.cfg.shell_kind = shell;
+            let session = pending.launch(uuid::Uuid::new_v4());
+            for input in [
+                match_input(std::path::Path::new("file")),
+                patch_input(std::path::Path::new("file"), 1),
+            ] {
+                let (ok, content) = tool_result(request_tool(&session, "unsupported", input)).await;
+                assert!(!ok);
+                assert!(content.contains("unavailable"));
+            }
+            assert!(events.try_recv().is_err());
+            session.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_file_tool_cancellation_rejects_actual_card_and_releases_actor() {
+        let (mut pending, mut events, _) = pending_mcp_session();
+        pending.actor.remote_caps = Some(RemoteCapabilities {
+            python3: true,
+            perl: false,
+            diff: true,
+        });
+        let session = pending.launch(uuid::Uuid::new_v4());
+        for (input, event) in [
+            (match_input(std::path::Path::new("file")), "match_proposed"),
+            (
+                patch_input(std::path::Path::new("file"), 1),
+                "patch_proposed",
+            ),
+        ] {
+            let reply = request_tool(&session, "outer-mcp-id", input);
+            let proposal = next_event(&mut events, event).await;
+            let card_id = proposal["id"].as_str().unwrap();
+            assert_ne!(card_id, "outer-mcp-id");
+            drop(reply);
+            assert_eq!(
+                next_event(&mut events, "command_rejected").await["id"],
+                card_id
+            );
+        }
+        let reply = request_tool(
+            &session,
+            "after-cancel",
+            ExternalToolInput::LoadSkill(LoadSkillInput {
+                id: "missing".into(),
+            }),
+        );
+        assert!(!tool_result(reply).await.0);
+        session.stop().await;
     }
 
     #[tokio::test]
@@ -3250,20 +3390,23 @@ mod tests {
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
             assert!(path == DOWNLOAD_REMOTE_PATH || path == "/home/test/pending.log");
             assert_eq!(flags.bits(), russh_sftp::protocol::OpenFlags::READ.bits());
-            Ok(russh_sftp::protocol::Handle { id, handle: path })
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: path.into(),
+            })
         }
 
         async fn read(
             &mut self,
             id: u32,
-            handle: String,
+            handle: russh_sftp::protocol::SftpHandle,
             offset: u64,
             len: u32,
         ) -> Result<russh_sftp::protocol::Data, Self::Error> {
-            if handle == "/home/test/pending.log" {
+            if handle.as_bytes() == b"/home/test/pending.log" {
                 std::future::pending::<()>().await;
             }
-            assert_eq!(handle, DOWNLOAD_REMOTE_PATH);
+            assert_eq!(handle.as_bytes(), DOWNLOAD_REMOTE_PATH.as_bytes());
             let offset = offset as usize;
             if offset >= DOWNLOAD_BYTES.len() {
                 return Err(russh_sftp::protocol::StatusCode::Eof);
@@ -3278,7 +3421,7 @@ mod tests {
         async fn close(
             &mut self,
             id: u32,
-            _: String,
+            _: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             Ok(russh_sftp::protocol::Status {
                 id,
@@ -3322,6 +3465,7 @@ mod tests {
             timeout_secs: 5,
             log: null_logger(),
             prompt_ctx: None,
+            verified_key: None,
         };
         let (mut handle, _) = ssh_connect_stream(ctx, client, "download-test".into(), 22)
             .await

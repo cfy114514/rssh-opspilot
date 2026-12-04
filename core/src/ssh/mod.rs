@@ -7,6 +7,7 @@ pub mod forward;
 pub mod known_hosts;
 pub mod prompt;
 pub mod sftp;
+pub mod transfer;
 
 #[cfg(test)]
 mod auth_tests;
@@ -30,6 +31,9 @@ pub(crate) mod test_support {
         let state = Arc::new(AppState {
             #[cfg(any(windows, macos, linux))]
             automation: Default::default(),
+            aws_auth: Arc::new(
+                crate::aws::auth::AwsAuth::new(secret_store.clone(), PathBuf::new()).unwrap(),
+            ),
             codex_auth: Arc::new(
                 crate::ai::codex_auth::CodexAuth::new(
                     db.clone(),
@@ -49,7 +53,9 @@ pub(crate) mod test_support {
             #[cfg(any(windows, macos, linux, ohos))]
             serial_backend: crate::terminal::serial::native_backend().unwrap(),
             telnet_sessions: Mutex::new(HashMap::new()),
+            ssm_sessions: Mutex::new(HashMap::new()),
             sftp_sessions: Mutex::new(HashMap::new()),
+            sftp_transfers: Default::default(),
             transfer_cancels: Mutex::new(HashMap::new()),
             active_forwards: Mutex::new(HashMap::new()),
             auth_waiters: Mutex::new(HashMap::new()),

@@ -8,6 +8,7 @@ pub struct RuntimeCapabilities {
     pub local_pty: bool,
     pub serial: bool,
     pub local_discovery: bool,
+    pub cloud_discovery: bool,
     pub ssh_agent: bool,
     pub default_key_files: bool,
     pub cli_install: bool,
@@ -33,6 +34,7 @@ impl RuntimeCapabilities {
             local_pty: cfg!(any(windows, macos, linux)),
             serial: cfg!(any(windows, macos, linux)),
             local_discovery: cfg!(any(windows, macos, linux)),
+            cloud_discovery: true,
             ssh_agent: cfg!(any(windows, macos, linux)),
             default_key_files: cfg!(any(windows, macos, linux)),
             cli_install: cfg!(any(windows, macos, linux)),
@@ -42,7 +44,7 @@ impl RuntimeCapabilities {
             // Native file pickers support multiple sources on desktop and mobile.
             // Directory authorization remains a separate host capability.
             file_multi_select: true,
-            directory_transfer: cfg!(any(windows, macos, linux)),
+            directory_transfer: cfg!(any(windows, macos, linux, android, ios)),
             plugins: true,
             terminal_automation: cfg!(any(windows, macos, linux)),
             native_clipboard: cfg!(any(windows, macos, linux)),
@@ -127,6 +129,7 @@ mod tests {
             "localPty",
             "serial",
             "localDiscovery",
+            "cloudDiscovery",
             "sshAgent",
             "defaultKeyFiles",
             "cliInstall",
@@ -149,6 +152,7 @@ mod tests {
         }
         // The remaining field is the terminalPolicy object checked below.
         assert_eq!(value.as_object().unwrap().len(), boolean_keys.len() + 1);
+        assert_eq!(value["cloudDiscovery"], true);
         assert_eq!(value["fileMultiSelect"], true);
         assert_eq!(value["releaseUpdateCheck"], !cfg!(ios));
         assert_eq!(value["systemBack"], cfg!(android));

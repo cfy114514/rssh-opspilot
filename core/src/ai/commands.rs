@@ -340,7 +340,7 @@ impl AiSessionInfo {
 /// pair — precisely because the kind is closed: the type makes the old
 /// stringly-typed `_ => unknown_target_kind` runtime error (which was duplicated
 /// across session start, rebind, and the headless rebind) impossible to reach.
-/// Wire shape: `{ "kind": "ssh"|"local"|"serial"|"telnet", "id": "<session id>" }`.
+/// Wire shape: `{ "kind": "ssh"|"local"|"serial"|"telnet"|"ssm", "id": "<session id>" }`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "lowercase")]
 pub enum AiTarget {
@@ -353,6 +353,8 @@ pub enum AiTarget {
     /// (`ShellKind::Telnet`: no sentinel, user-driven completion), but the LLM
     /// steering targets network-OS CLIs instead of UART peers.
     Telnet(String),
+    /// Native Session Manager shell, independent of host PTY availability.
+    Ssm(String),
 }
 
 impl AiTarget {
@@ -362,7 +364,8 @@ impl AiTarget {
             AiTarget::Ssh(id)
             | AiTarget::Local(id)
             | AiTarget::Serial(id)
-            | AiTarget::Telnet(id) => id,
+            | AiTarget::Telnet(id)
+            | AiTarget::Ssm(id) => id,
         }
     }
 }
@@ -392,6 +395,7 @@ fn target_environment(
             return Err(AppError::not_found("serial_session_not_found", json!({})))
         }
         AiTarget::Telnet(_) => SessionKind::Telnet,
+        AiTarget::Ssm(_) => SessionKind::Ssm,
     };
     let target = owned_ready_ai_target(state, target.id(), kind, owner)?;
     let (shell, _) = target_shell_default(&target);
@@ -536,6 +540,7 @@ pub async fn ai_session_start_impl(
         state, host, owner, tab_id, target, skill, provider, model, locale, resume, None, shell,
     )
     .await
+    .map(|(info, _)| info)
 }
 
 /// Start a providerless conversation after the MCP bridge has obtained consent.
@@ -547,7 +552,7 @@ pub async fn ai_mcp_session_start_impl(
     target: AiTarget,
     title: String,
     shell: Option<super::shell::ShellKind>,
-) -> AppResult<AiSessionInfo> {
+) -> AppResult<(AiSessionInfo, Vec<skills::SkillSummary>)> {
     start_session_impl(
         state,
         host,
@@ -579,7 +584,7 @@ async fn start_session_impl(
     resume: Option<String>,
     mcp_title: Option<String>,
     shell: Option<super::shell::ShellKind>,
-) -> AppResult<AiSessionInfo> {
+) -> AppResult<(AiSessionInfo, Vec<skills::SkillSummary>)> {
     let mut owner_reservation =
         crate::commands::lifecycle::reserve_ai_owner(state, tab_id.clone(), owner.clone())?;
     {
@@ -652,9 +657,16 @@ async fn start_session_impl(
     // Snapshot the editable template, response language and lazy skill catalog.
     // The actor renders placeholders using its current target shell per request.
     let _ = skill; // 前端不再选；保留参数兼容
-    let (system_prompt, user_skills_cache) = match &driver {
-        session::SessionDriver::Ai(_) => (prompts::get(&state.db)?, skills::list_user(&state.db)?),
-        session::SessionDriver::Mcp { .. } => (String::new(), Vec::new()),
+    let user_skills_cache = skills::list_user(&state.db)?;
+    let (system_prompt, available_skills) = match &driver {
+        session::SessionDriver::Ai(_) => (prompts::get(&state.db)?, Vec::new()),
+        session::SessionDriver::Mcp { .. } => (
+            String::new(),
+            user_skills_cache
+                .iter()
+                .map(skills::SkillSummary::from)
+                .collect(),
+        ),
     };
 
     // 3. Conversation identity. Resume revives a persisted history under its
@@ -739,7 +751,7 @@ async fn start_session_impl(
         is_new_conversation,
         &target_key,
     )?;
-    Ok(info)
+    Ok((info, available_skills))
 }
 
 pub(crate) fn activate_pending_ai_session(
@@ -990,23 +1002,68 @@ pub async fn ai_command_result_impl(
     tab_id: &str,
     expected_owner: &crate::state::SessionOwner,
     tool_call_id: String,
-    exit_code: i32,
-    output: String,
-    timed_out: bool,
-    early_terminated: bool,
+    _exit_code: i32,
+    _output: String,
+    _timed_out: bool,
+    _early_terminated: bool,
     expected_instance_id: Option<&str>,
 ) -> AppResult<()> {
+    // Older tool cards use this wire contract for affirmative approval.
+    // A terminal card accepts only its own core executor's output.
     ai_send_processed_action(state, tab_id, expected_owner, expected_instance_id, |ack| {
-        UserAction::CommandResult {
+        UserAction::ApproveTool {
             command_id: tool_call_id,
-            exit_code,
-            output,
-            timed_out,
-            early_terminated,
             ack: Some(ack),
         }
     })
     .await
+}
+
+pub async fn ai_terminal_command(
+    owner: crate::state::SessionOwner,
+    state: &AppState,
+    tab_id: String,
+    instance_id: String,
+    tool_call_id: String,
+    target_session_id: String,
+    action: session::TerminalCommandAction,
+) -> AppResult<Option<session::AiTerminalMutation>> {
+    let (receipt, mutations) =
+        with_owned_ready_ai_session(state, &tab_id, &owner, Some(&instance_id), |session| {
+            ensure_ai_running(session)?;
+            if session.target_id != target_session_id {
+                return Err(ai_session_not_found());
+            }
+            if matches!(action, session::TerminalCommandAction::Submit)
+                && !session.shell.borrow().is_raw_device()
+            {
+                return Err(AppError::other("ai_shell_invalid", json!({})));
+            }
+            let receipt = session.terminal_commands.request(
+                &tool_call_id,
+                &target_session_id,
+                &owner,
+                action,
+            )?;
+            Ok((receipt, session.terminal_mutations.clone()))
+        })?;
+    if let Some(mut receipt) = receipt {
+        receipt
+            .wait_for(|finished| *finished)
+            .await
+            .map_err(|_| AppError::other("ai_session_stopped", json!({})))?;
+    }
+    let mutation = locked(&mutations)?
+        .iter()
+        .rev()
+        .find(|item| {
+            matches!(
+                item.kind.as_str(),
+                "command_completed" | "command_rejected" | "patch_completed" | "match_completed"
+            ) && item.payload["id"].as_str() == Some(&tool_call_id)
+        })
+        .cloned();
+    Ok(mutation)
 }
 
 pub async fn ai_command_reject_impl(
@@ -1258,6 +1315,7 @@ pub fn ai_session_rebind_target_impl(
                     json!({ "expected": s.target_key, "actual": new_target_key }),
                 ));
             }
+            s.terminal_commands.rebind(&target_id)?;
             s.action_tx
                 .send(UserAction::RebindTarget {
                     target_id: target_id.clone(),
@@ -1386,6 +1444,12 @@ pub(crate) fn conversation_target_key(state: &AppState, target: &AiTarget) -> Ap
                     region,
                     instance_id,
                     ..
+                })
+                | Some(crate::models::ConnectorSpec::AwsNative {
+                    account_id,
+                    region,
+                    instance_id,
+                    ..
                 }) => {
                     format!("aws_ssm:{}", json!([account_id, region, instance_id]))
                 }
@@ -1412,6 +1476,28 @@ pub(crate) fn conversation_target_key(state: &AppState, target: &AiTarget) -> Ap
                 .get(id)
                 .ok_or_else(|| AppError::not_found("telnet_session_not_found", json!({})))?;
             format!("telnet:{}", h.peer())
+        }
+        AiTarget::Ssm(id) => {
+            let sessions = locked(&state.ssm_sessions)?;
+            let handle = sessions
+                .get(id)
+                .ok_or_else(|| AppError::not_found("aws_ssm_not_found", json!({})))?;
+            match handle.connector() {
+                crate::models::ConnectorSpec::AwsNative {
+                    account_id,
+                    region,
+                    instance_id,
+                    ..
+                } => {
+                    format!("aws_ssm:{}", json!([account_id, region, instance_id]))
+                }
+                _ => {
+                    return Err(AppError::config(
+                        "dynamic_discovery_connector_invalid",
+                        json!({}),
+                    ))
+                }
+            }
         }
     })
 }
@@ -2197,7 +2283,7 @@ mod tests {
             );
         }
         assert_eq!(conversation_target_key(state, &others[0]).unwrap(), "local");
-        let info = ai_mcp_session_start_impl(
+        let (info, _) = ai_mcp_session_start_impl(
             state,
             host.clone(),
             owner.clone(),
@@ -2348,7 +2434,7 @@ mod tests {
         let (_peer, _) = listener.accept().unwrap();
         reservation.activate(ReadySession::Telnet(handle)).unwrap();
         let target = AiTarget::Telnet(id.clone());
-        let info = ai_mcp_session_start_impl(
+        let (info, _) = ai_mcp_session_start_impl(
             state,
             host.clone(),
             owner.clone(),

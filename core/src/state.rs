@@ -18,6 +18,7 @@ use crate::terminal::telnet::TelnetHandle;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
     Ssh,
+    Ssm,
     #[cfg(any(windows, macos, linux, ohos))]
     Pty,
     #[cfg(any(windows, macos, linux, ohos))]
@@ -112,10 +113,13 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub secret_store: Arc<dyn SecretStore>,
     pub codex_auth: Arc<crate::ai::codex_auth::CodexAuth>,
+    pub aws_auth: Arc<crate::aws::auth::AwsAuth>,
     /// Single source of truth for connection identity, ownership and lifecycle.
     /// Typed handle maps below contain Ready handles only.
     pub lifecycle_sessions: Mutex<HashMap<String, SessionRecord>>,
     pub sessions: Mutex<HashMap<String, SessionHandle>>,
+    /// Native AWS Session Manager transport has no local PTY dependency.
+    pub ssm_sessions: Mutex<HashMap<String, crate::aws::ssm::SsmHandle>>,
     #[cfg(any(windows, macos, linux, ohos))]
     pub pty_sessions: Mutex<HashMap<String, PtyHandle>>,
     #[cfg(any(windows, macos, linux, ohos))]
@@ -128,6 +132,7 @@ pub struct AppState {
     /// 进行中的 SFTP 传输 cancel flag：transfer_id → AtomicBool。
     /// 用户在传输页点"取消"会把对应位置 1，streaming 循环每个 chunk 查一次，
     /// 命中即提前 Err 退出。传输结束（成功 / 失败 / 取消）都从 map 里移除。
+    pub sftp_transfers: crate::commands::sftp_transfer::TransferRegistry,
     pub transfer_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub active_forwards: Mutex<HashMap<String, ForwardHandle>>,
     /// Keyboard-interactive prompt：prompt_id → owner/nonce/sender。
@@ -175,6 +180,10 @@ impl AppState {
         Ok(Self {
             #[cfg(any(windows, macos, linux))]
             automation: Default::default(),
+            aws_auth: Arc::new(crate::aws::auth::AwsAuth::new(
+                secrets.store.clone(),
+                data_dir.clone(),
+            )?),
             codex_auth: Arc::new(crate::ai::codex_auth::CodexAuth::new(
                 db.clone(),
                 secrets.store.clone(),
@@ -184,6 +193,7 @@ impl AppState {
             secret_store: secrets.store,
             lifecycle_sessions: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            ssm_sessions: Mutex::new(HashMap::new()),
             #[cfg(any(windows, macos, linux, ohos))]
             pty_sessions: Mutex::new(HashMap::new()),
             #[cfg(any(windows, macos, linux, ohos))]
@@ -192,6 +202,7 @@ impl AppState {
             serial_backend: services.serial,
             telnet_sessions: Mutex::new(HashMap::new()),
             sftp_sessions: Mutex::new(HashMap::new()),
+            sftp_transfers: Default::default(),
             transfer_cancels: Mutex::new(HashMap::new()),
             active_forwards: Mutex::new(HashMap::new()),
             auth_waiters: Mutex::new(HashMap::new()),

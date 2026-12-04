@@ -11,12 +11,14 @@ import type {
   CommandBlockRedactionSettings as RedactionSettings,
 } from "../terminal/command-block-redaction.ts";
 import type { CommandBlockSplitMode } from "../terminal/command-blocks.ts";
+import type { Snippet } from "../terminal/snippet-parameters.ts";
 import {
   COMMAND_BLOCK_MAX_LINES_DEFAULT,
   normalizeCommandBlockMaxLines,
 } from "../terminal/limits.ts";
 import type { ViewportSnapshot } from "../terminal/viewport-snapshot.ts";
 import { toast } from "./toast.svelte.ts";
+import type { AwsAuthCommit } from "./aws-auth.svelte.ts";
 
 export type { CommandBlockSplitMode } from "../terminal/command-blocks.ts";
 import { addSplit, collectLeafIds, leaf, normalizeRatio, removeLeaf, replaceLeaf } from "../terminal/layout.ts";
@@ -31,13 +33,13 @@ export { capabilities };
 /* ═══════════════════════════════════════════════════════
    Types
    ═══════════════════════════════════════════════════════ */
-export type TabType = "home" | "ssh" | "local" | "serial" | "telnet" | "docker_exec" | "kubectl_exec" | "aws_ssm" | "forward" | "edit";
+export type TabType = "home" | "ssh" | "local" | "serial" | "telnet" | "docker_exec" | "kubectl_exec" | "aws_ssm" | "aws_native" | "forward" | "edit";
 /** Tab types that render a TerminalPane (byte-stream terminals). */
 export type TerminalTabType = Exclude<TabType, "home" | "forward" | "edit">;
 export type TerminalConnectionStatus = "connecting" | "connected" | "disconnected";
 export function isTerminalTabType(type: TabType): type is TerminalTabType {
   return type === "ssh" || type === "local" || type === "serial" || type === "telnet"
-    || type === "docker_exec" || type === "kubectl_exec" || type === "aws_ssm";
+    || type === "docker_exec" || type === "kubectl_exec" || type === "aws_ssm" || type === "aws_native";
 }
 export type AiCapableTabType = TerminalTabType;
 export function isAiCapableTabType(type: TabType): type is AiCapableTabType {
@@ -45,6 +47,7 @@ export function isAiCapableTabType(type: TabType): type is AiCapableTabType {
 }
 /** Connector tabs use their existing PTY, including the remote shell. */
 export function aiTargetKind(type: AiCapableTabType): AiTargetKind {
+  if (type === "aws_native") return "ssm";
   return type === "docker_exec" || type === "kubectl_exec" || type === "aws_ssm" ? "local" : type;
 }
 export interface Tab {
@@ -68,6 +71,7 @@ export type SettingsPage =
   | "highlights"
   | "sync"
   | "recording-settings"
+  | "incident-reports"
   | "playback"
   | "shell-settings"
   | "command-blocks"
@@ -142,15 +146,17 @@ export interface TelnetProfile {
   save_script_to_remote?: boolean;
   group_id: string | null;
 }
-export type DynamicPlatform = "docker" | "k8s" | "aws_ssm";
+export type DynamicPlatform = "docker" | "k8s" | "aws_ssm" | "aws_native";
 export type ConnectorSpec =
   | { type: "docker_exec"; context: string; container_id: string; container_name: string; shell: string }
   | { type: "kubectl_exec"; context: string; namespace: string; pod: string; container: string | null; shell: string }
-  | { type: "aws_ssm"; profile: string; region: string; instance_id: string; account_id: string };
+  | { type: "aws_ssm"; profile: string; region: string; instance_id: string; account_id: string }
+  | { type: "aws_native"; source_id: string; region: string; instance_id: string; account_id: string };
 export type DynamicDiscoverySource =
   | { id: string; name: string; enabled: boolean; platform: "docker"; context: string; shell: string }
   | { id: string; name: string; enabled: boolean; platform: "k8s"; context: string; namespace: string | null; shell: string }
-  | { id: string; name: string; enabled: boolean; platform: "aws_ssm"; profile: string; region: string; only_ssm_available: boolean };
+  | { id: string; name: string; enabled: boolean; platform: "aws_ssm"; profile: string; region: string; only_ssm_available: boolean }
+  | { id: string; name: string; enabled: boolean; platform: "aws_native"; region: string; only_ssm_available: boolean };
 export interface DynamicDiscoveryContext {
   platform: DynamicPlatform;
   name: string;
@@ -181,7 +187,7 @@ export interface DynamicDiscoverySnapshot {
   targets: DynamicDiscoveredTarget[];
   errors: DynamicDiscoveryError[];
 }
-export interface Snippet { name: string; command: string; }
+export type { Snippet } from "../terminal/snippet-parameters.ts";
 export interface HighlightRule { keyword: string; name: string; color: string; enabled: boolean; is_regex: boolean; is_case_sensitive: boolean; }
 export interface RemoteEntry {
     name: string;
@@ -582,6 +588,7 @@ function homeItemIdForTab(tab: Tab): string | null {
     case "docker_exec":
     case "kubectl_exec":
     case "aws_ssm":
+    case "aws_native":
       return meta?.sourceId && meta.dynamicTargetId
         ? `dynamic:${meta.sourceId}:${meta.dynamicTargetId}`
         : null;
@@ -785,9 +792,9 @@ interface TerminalControls {
   /** Read-only minimap projection of the visible viewport, for the broadcast
    *  editor's session previews. Optional: panes that predate it just show blank. */
   readViewport?(): ViewportSnapshot | null;
-  /** Read-only text of the visible viewport, one string per row, for the
-   *  hover preview. Optional, same as readViewport. */
-  readViewportText?(): string[] | null;
+  /** Read-only viewport text, or the live screen's tail when recentRows is
+   *  supplied. Optional, same as readViewport. */
+  readViewportText?(recentRows?: number): string[] | null;
 }
 
 const _terminalControls = new Map<string, TerminalControls>();
@@ -812,9 +819,7 @@ export function terminalGetSelection(tabId: string): string {
 export function terminalPaste(tabId: string, text: string) {
   _terminalControls.get(tabId)?.paste(text);
 }
-/** Snippet picker (and any "run this text" action): send user text to the
- *  active terminal honoring its EOL. Distinct from sendToTerminal, which is for
- *  raw control sequences and must never transform line endings. */
+/** Send user text to the active terminal honoring its EOL. */
 export function sendTextToActiveTerminal(text: string) {
   _terminalControls.get(_activeTabId)?.sendText(text);
 }
@@ -831,10 +836,10 @@ export function readTerminalViewport(tabId: string): ViewportSnapshot | null {
   return _terminalControls.get(tabId)?.readViewport?.() ?? null;
 }
 
-/** Read-only viewport text (one string per row) for a tab's hover preview, or
+/** Read-only viewport text, or recent live rows, for a tab's preview. Returns
  *  null if unavailable. Reuses the tab's existing terminal buffer. */
-export function readTerminalViewportText(tabId: string): string[] | null {
-  return _terminalControls.get(tabId)?.readViewportText?.() ?? null;
+export function readTerminalViewportText(tabId: string, recentRows?: number): string[] | null {
+  return _terminalControls.get(tabId)?.readViewportText?.(recentRows) ?? null;
 }
 /* ─── Session registry (for broadcast) ─── */
 interface SessionEntry {
@@ -917,10 +922,22 @@ export function broadcastToSessions(tabIds: string[], text: string) {
 }
 
 /* ─── Snippet picker ─── */
-let _snippetPickerOpen = $state(false);
-export function snippetPickerOpen() { return _snippetPickerOpen; }
-export function openSnippetPicker() { _snippetPickerOpen = true; }
-export function closeSnippetPicker() { _snippetPickerOpen = false; }
+let _snippetPickerTargetId = $state<string | null>(null);
+export function snippetPickerOpen() { return _snippetPickerTargetId !== null; }
+export function snippetPickerTargetId() { return _snippetPickerTargetId; }
+export function openSnippetPicker(targetId = _activeTabId) { _snippetPickerTargetId = targetId; }
+export function closeSnippetPicker() { _snippetPickerTargetId = null; }
+export function sendSnippetToTerminal(targetId: string, text: string): boolean {
+  const tab = _tabs.find(candidate => candidate.id === targetId);
+  const controls = _terminalControls.get(targetId);
+  if (!tab || !controls || terminalConnectionStatus(targetId) !== "connected") return false;
+  // The picker returns keyboard focus to the active pane when it closes.
+  const workspaceId = tab.workspaceId ?? tab.id;
+  if (_activeWorkspaceId !== workspaceId) setActiveWorkspace(workspaceId);
+  setActivePane(targetId);
+  controls.sendText(text);
+  return true;
+}
 
 /** Open a terminal tab from a saved serial profile (Home cards + the manager
  *  use this). meta carries the config in snake_case — TerminalPane feeds it to
@@ -998,6 +1015,8 @@ function connectorTabType(spec: ConnectorSpec): Extract<TerminalTabType, Connect
       return "kubectl_exec";
     case "aws_ssm":
       return "aws_ssm";
+    case "aws_native":
+      return "aws_native";
   }
 
   const _exhaustive: never = spec;
@@ -1542,8 +1561,12 @@ export async function loadTelnetProfiles(): Promise<TelnetProfile[]> {
 export async function loadDynamicDiscoverySources(): Promise<DynamicDiscoverySource[]> {
   return invoke<DynamicDiscoverySource[]>("list_dynamic_discovery_sources");
 }
-export async function saveDynamicDiscoverySources(sources: DynamicDiscoverySource[]): Promise<void> {
-  await invoke("save_dynamic_discovery_sources", { sources });
+export async function saveDynamicDiscoverySources(sources: DynamicDiscoverySource[], authCommit?: AwsAuthCommit, expectedSources?: DynamicDiscoverySource[]): Promise<void> {
+  await invoke("save_dynamic_discovery_sources", {
+    sources,
+    ...(authCommit ? { authCommit } : {}),
+    ...(expectedSources ? { expectedSources } : {}),
+  });
 }
 export async function dynamicDiscoveryToolStatus(platform: DynamicPlatform): Promise<DynamicDiscoveryToolStatus> {
   return invoke<DynamicDiscoveryToolStatus>("dynamic_discovery_tool_status", { platform });
@@ -1553,6 +1576,10 @@ export async function loadDynamicDiscoveryContexts(platform: DynamicPlatform): P
 }
 export async function loadSnippets(): Promise<Snippet[]> {
   return invoke<Snippet[]>("load_snippets");
+}
+
+export function updateSnippet(snippet: Snippet | null, edit?: { index: number; previous: Snippet }): Promise<Snippet[]> {
+  return invoke<Snippet[]>("update_snippet", { ...edit, snippet });
 }
 export async function loadHighlights(): Promise<HighlightRule[]> {
   return invoke<HighlightRule[]>("list_highlights");

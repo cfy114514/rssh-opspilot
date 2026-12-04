@@ -945,6 +945,10 @@ mod tests {
         AppState {
             #[cfg(any(windows, macos, linux))]
             automation: Default::default(),
+            aws_auth: std::sync::Arc::new(
+                crate::aws::auth::AwsAuth::new(secret_store.clone(), std::path::PathBuf::new())
+                    .unwrap(),
+            ),
             codex_auth: std::sync::Arc::new(
                 crate::ai::codex_auth::CodexAuth::new(
                     db.clone(),
@@ -964,7 +968,9 @@ mod tests {
             #[cfg(any(windows, macos, linux, ohos))]
             serial_backend: crate::terminal::serial::native_backend().unwrap(),
             telnet_sessions: Default::default(),
+            ssm_sessions: Default::default(),
             sftp_sessions: Default::default(),
+            sftp_transfers: Default::default(),
             transfer_cancels: Default::default(),
             active_forwards: Default::default(),
             auth_waiters: Default::default(),

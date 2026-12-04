@@ -149,6 +149,7 @@ pub fn run_with(
     #[cfg(android)]
     let builder = builder
         .plugin(crate::platform::tauri::navigation::init())
+        .plugin(crate::files::android::init())
         .plugin(ssh_keep_alive::init());
     builder
         .on_page_load(|_webview, _payload| {
@@ -193,6 +194,13 @@ pub fn run_with(
                     }
                     // Close only sessions belonging to this window.
                     rssh_core::commands::lifecycle::close_window_sessions(&state, _window.label());
+                    let auth = state.aws_auth.clone();
+                    let owner = rssh_core::state::SessionOwner::Window(_window.label().into());
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(error) = auth.cancel_owner(&owner).await {
+                            log::warn!("Failed to cancel closed-window AWS authorization: {error}");
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -277,6 +285,12 @@ pub fn run_with(
             commands::discovery::dynamic_discovery_tool_status,
             commands::discovery::list_dynamic_discovery_contexts,
             commands::discovery::discover_dynamic_targets,
+            commands::incident_report::list_incident_reports,
+            commands::incident_report::load_incident_report,
+            commands::incident_report::select_incident_report,
+            commands::incident_report::delete_incident_report,
+            commands::incident_report::capture_incident_excerpt,
+            commands::incident_report::update_incident_report,
             // settings & snippets & highlights
             commands::settings::get_setting,
             commands::settings::set_setting,
@@ -286,6 +300,7 @@ pub fn run_with(
             commands::settings::update_highlight,
             commands::settings::load_snippets,
             commands::settings::save_snippets,
+            commands::settings::update_snippet,
             commands::settings::reset_highlights,
             commands::settings::list_recordings,
             commands::settings::read_recording,
@@ -322,6 +337,17 @@ pub fn run_with(
             commands::session::ssh_host_key_cancel,
             // session lifecycle
             commands::lifecycle::reconcile_sessions,
+            commands::lifecycle::session_cleanup_status,
+            // Native AWS: available without a local shell on every host.
+            commands::aws::aws_signin_status,
+            commands::aws::aws_signin_start,
+            commands::aws::aws_signin_complete,
+            commands::aws::aws_signin_cancel,
+            commands::aws::aws_signin_logout,
+            commands::aws::aws_ssm_open,
+            commands::aws::aws_ssm_write,
+            commands::aws::aws_ssm_resize,
+            commands::aws::aws_ssm_close,
             // PTY (desktop hosts and capability-probed HarmonyOS PC)
             #[cfg(any(windows, macos, linux, ohos))]
             commands::pty::list_shells,
@@ -378,6 +404,7 @@ pub fn run_with(
             // SFTP
             commands::sftp::sftp_connect,
             commands::sftp::sftp_connect_session,
+            commands::sftp::sftp_register_transfer,
             commands::sftp::sftp_home,
             commands::sftp::sftp_list,
             commands::sftp::sftp_walk_remote_dir,
@@ -391,10 +418,10 @@ pub fn run_with(
             commands::sftp::sftp_upload_from,
             commands::sftp::sftp_pick_save_path,
             commands::sftp::sftp_pick_open_path,
-            #[cfg(any(windows, macos, linux, ohos))]
             commands::sftp::sftp_pick_folder,
             commands::sftp::sftp_pick_open_files,
             commands::sftp::sftp_cancel_transfer,
+            commands::sftp::sftp_forget_transfer,
             commands::files::save_text_file,
             commands::sftp::sftp_remove,
             commands::sftp::sftp_rename,
@@ -446,6 +473,7 @@ pub fn run_with(
             commands::ai::ai_session_set_shell,
             commands::ai::ai_cancel_stream,
             commands::ai::ai_user_message,
+            commands::ai::ai_terminal_command,
             commands::ai::ai_command_result,
             commands::ai::ai_command_reject,
             commands::ai::ai_audit_save,

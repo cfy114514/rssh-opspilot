@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 thiserror = "2"
 rusqlite = { workspace = true, features = ["bundled"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
@@ -25,7 +26,7 @@ tokio = { workspace = true, features = ["sync", "macros", "net", "io-util", "rt"
 async-trait = { workspace = true }
 
 # SFTP
-russh-sftp = "2"
+russh-sftp = "4"
 
 # Plugin packages are user-supplied zips (manifest.json + index.html + assets).
 # Default features on: accept any standard compression a packager might emit.
@@ -39,6 +40,13 @@ argon2 = "0.5"
 chacha20poly1305 = "0.10"
 getrandom = "0.2"
 sha2 = "0.10"
+# Native AWS Sign-In, SigV4 APIs and Session Manager streams (no external CLI).
+aws-sigv4 = "1"
+aws-credential-types = "1"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+quick-xml = { version = "0.38", features = ["serialize"] }
+aes-gcm = "0.10"
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 # 进程内 passphrase 缓存的内存清零保护（drop 时擦写底层字节）
 zeroize = { version = "1", features = ["derive"] }
 regex = "1"
@@ -62,9 +70,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream", "system-proxy"] }
 
-# Raw termios access for the serial `xany` (IXANY) flag — the serialport crate
-# doesn't expose it. Discovery also checks file ownership on Unix desktops.
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# Native no-replace rename and no-follow file opens are shared by transfers.
+# Desktop serial also uses raw termios for `xany` (IXANY); discovery checks file ownership.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # Native desktop PTY and serial retain their existing backends.
@@ -99,4 +107,3 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 mockito = "1.7.2"
-tempfile = { workspace = true }

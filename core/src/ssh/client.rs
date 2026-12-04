@@ -11,6 +11,7 @@ use tokio::time::{timeout, Duration};
 
 use crate::error::{locked, AppError, AppResult};
 use crate::models::{Credential, Profile, TerminalEncoding};
+use crate::terminal::capture::OutputTap;
 use crate::terminal::recorder::Recorder;
 
 use super::encoding::{encode_input, OutputDecoder};
@@ -159,6 +160,7 @@ pub struct SshHandler {
     port: u16,
     known_hosts_path: PathBuf,
     key_mismatch: Arc<StdMutex<bool>>,
+    verified_key: Option<Arc<StdMutex<Option<String>>>>,
     /// Remote listening port -> consumer for forwarded channels on that port.
     forwarded_channels: ForwardedChannelRouter,
     /// Surface TOFU fingerprints / known_hosts write errors back to the user.
@@ -278,9 +280,11 @@ impl SshHandler {
         let log = self.log.clone();
         let ctx = self.prompt_ctx.clone();
         let mismatch = self.key_mismatch.clone();
+        let verified_key = self.verified_key.clone();
+        let verified_fingerprint = fp.clone();
 
         async move {
-            match check {
+            let result = match check {
                 Ok(true) => Ok(true),
                 // 未知主机：有 ctx 走 xterm 确认，无 ctx（SFTP/Forward 后台连接）直接拒绝。
                 Ok(false) => match ctx {
@@ -307,7 +311,15 @@ impl SshHandler {
                         Ok(false)
                     }
                 },
+            };
+            if matches!(result, Ok(true)) {
+                if let Some(capture) = verified_key {
+                    if let Ok(mut key) = capture.lock() {
+                        *key = Some(verified_fingerprint);
+                    }
+                }
             }
+            result
         }
     }
 }
@@ -459,6 +471,8 @@ pub struct DialCtx {
     pub timeout_secs: u64,
     pub log: LogFn,
     pub prompt_ctx: Option<AuthCtx>,
+    /// Captures only a key accepted by the real SSH handshake.
+    pub verified_key: Option<Arc<StdMutex<Option<String>>>>,
 }
 
 fn new_handler(
@@ -467,6 +481,7 @@ fn new_handler(
     known_hosts_path: PathBuf,
     log: LogFn,
     prompt_ctx: Option<AuthCtx>,
+    verified_key: Option<Arc<StdMutex<Option<String>>>>,
 ) -> (SshHandler, Arc<StdMutex<bool>>, ForwardedChannelRouter) {
     let mismatch = Arc::new(StdMutex::new(false));
     let fwd_channels: ForwardedChannelRouter = Arc::new(StdMutex::new(Default::default()));
@@ -475,6 +490,7 @@ fn new_handler(
         port,
         known_hosts_path,
         key_mismatch: mismatch.clone(),
+        verified_key,
         forwarded_channels: fwd_channels.clone(),
         log,
         prompt_ctx,
@@ -515,9 +531,11 @@ pub async fn ssh_connect(
         timeout_secs,
         log,
         prompt_ctx,
+        verified_key,
     } = ctx;
     let connect_timeout = Duration::from_secs(timeout_secs);
-    let (handler, mismatch, _fwd) = new_handler(&host, port, known_hosts_path, log, prompt_ctx);
+    let (handler, mismatch, _fwd) =
+        new_handler(&host, port, known_hosts_path, log, prompt_ctx, verified_key);
     match timeout(
         connect_timeout,
         client::connect(config, (host.as_str(), port), handler),
@@ -544,9 +562,11 @@ pub async fn ssh_connect_with_forward(
         timeout_secs,
         log,
         prompt_ctx,
+        verified_key,
     } = ctx;
     let connect_timeout = Duration::from_secs(timeout_secs);
-    let (handler, mismatch, fwd) = new_handler(&host, port, known_hosts_path, log, prompt_ctx);
+    let (handler, mismatch, fwd) =
+        new_handler(&host, port, known_hosts_path, log, prompt_ctx, verified_key);
     let handle = match timeout(
         connect_timeout,
         client::connect(config, (host.as_str(), port), handler),
@@ -581,9 +601,11 @@ where
         timeout_secs,
         log,
         prompt_ctx,
+        verified_key,
     } = ctx;
     let connect_timeout = Duration::from_secs(timeout_secs);
-    let (handler, mismatch, fwd) = new_handler(&host, port, known_hosts_path, log, prompt_ctx);
+    let (handler, mismatch, fwd) =
+        new_handler(&host, port, known_hosts_path, log, prompt_ctx, verified_key);
     let handle = match timeout(
         connect_timeout,
         client::connect_stream(config, stream, handler),
@@ -617,6 +639,7 @@ pub async fn establish_via_chain(
     timeout_secs: u64,
     log: LogFn,
     ctx: Option<&AuthCtx>,
+    verified_key: Option<Arc<StdMutex<Option<String>>>>,
 ) -> AppResult<(client::Handle<SshHandler>, ForwardedChannelRouter)> {
     if bastion_chain.is_empty() {
         let target_host = target_profile.host.clone();
@@ -626,7 +649,10 @@ pub async fn establish_via_chain(
             target_host, target_port
         ));
         let (h, fwd) = ssh_connect_with_forward(
-            dial_ctx_for_profile(&target_profile, &known_hosts_path, timeout_secs, &log, ctx),
+            DialCtx {
+                verified_key: verified_key.clone(),
+                ..dial_ctx_for_profile(&target_profile, &known_hosts_path, timeout_secs, &log, ctx)
+            },
             target_host,
             target_port,
         )
@@ -711,7 +737,10 @@ pub async fn establish_via_chain(
     .await?;
     log("Tunnel established. SSH handshake with target ...".to_owned());
     ssh_connect_stream(
-        dial_ctx_for_profile(&target_profile, &known_hosts_path, timeout_secs, &log, ctx),
+        DialCtx {
+            verified_key: verified_key.clone(),
+            ..dial_ctx_for_profile(&target_profile, &known_hosts_path, timeout_secs, &log, ctx)
+        },
         tunnel.into_stream(),
         target_host,
         target_port,
@@ -732,6 +761,7 @@ fn dial_ctx_for_profile(
         timeout_secs,
         log: log.clone(),
         prompt_ctx: ctx.cloned(),
+        verified_key: None,
     }
 }
 
@@ -778,24 +808,27 @@ mod tests {
     #[tokio::test]
     async fn raw_host_key_preserves_headless_known_hosts_policy() {
         use russh::client::Handler;
-        use russh::keys::{known_hosts, ssh_key::private::Ed25519Keypair, PrivateKey};
+        use russh::keys::{known_hosts, ssh_key::private::Ed25519Keypair, HashAlg, PrivateKey};
 
         let dir = tempfile::tempdir().unwrap();
         let known_hosts_path = dir.path().join("known_hosts");
         let trusted: PrivateKey = Ed25519Keypair::from_seed(&[7; 32]).into();
         let changed: PrivateKey = Ed25519Keypair::from_seed(&[8; 32]).into();
+        let verified_key = Arc::new(StdMutex::new(None));
         let (mut handler, mismatch, _) = new_handler(
             "sample.invalid",
             22,
             known_hosts_path.clone(),
             null_logger(),
             None,
+            Some(verified_key.clone()),
         );
         let trusted_host_key = trusted.public_key().clone().into();
         let changed_host_key = changed.public_key().clone().into();
 
         assert!(!handler.check_server_key(&trusted_host_key).await.unwrap());
         assert!(!*mismatch.lock().unwrap());
+        assert!(verified_key.lock().unwrap().is_none());
         known_hosts::learn_known_hosts_path(
             "sample.invalid",
             22,
@@ -805,8 +838,20 @@ mod tests {
         .unwrap();
 
         assert!(handler.check_server_key(&trusted_host_key).await.unwrap());
+        let expected_fingerprint = trusted
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        assert_eq!(
+            verified_key.lock().unwrap().as_deref(),
+            Some(expected_fingerprint.as_str())
+        );
         assert!(!handler.check_server_key(&changed_host_key).await.unwrap());
         assert!(*mismatch.lock().unwrap());
+        assert_eq!(
+            verified_key.lock().unwrap().as_deref(),
+            Some(expected_fingerprint.as_str())
+        );
     }
 
     #[tokio::test]
@@ -889,14 +934,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gbk.cast");
         let mut recorder = Some(Recorder::new(path.clone(), 80, 24).unwrap());
+        let output = OutputTap::default();
+        let mut capture = output.start("").unwrap();
         let mut decoder =
             super::super::encoding::OutputDecoder::new(crate::models::TerminalEncoding::Gbk);
         for bytes in [&b"\x1b[32m\xd6"[..], &b"\xd0\xce\xc4\x1b[0m"[..]] {
             let decoded = decoder.decode(bytes, false);
-            publish_output(&app, "ssh:data:test", &mut recorder, &decoded);
+            publish_output(&app, "ssh:data:test", &output, &mut recorder, &decoded);
         }
         let remaining = decoder.decode(&[], true);
-        publish_output(&app, "ssh:data:test", &mut recorder, &remaining);
+        publish_output(&app, "ssh:data:test", &output, &mut recorder, &remaining);
         recorder.take().unwrap().finish().unwrap();
 
         let mut emitted = Vec::new();
@@ -905,6 +952,7 @@ mod tests {
             emitted.extend(STANDARD.decode(payload.as_str().unwrap()).unwrap());
         }
         let expected = "\x1b[32m中文\x1b[0m";
+        assert_eq!(capture.submit().unwrap().output, "中文");
         assert_eq!(emitted, expected.as_bytes());
         let cast = std::fs::read_to_string(path).unwrap();
         let recorded: String = cast
@@ -990,13 +1038,24 @@ pub enum SessionCmd {
     Close,
 }
 
+/// Immutable identity of an authenticated SSH connection, independent of profile edits.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VerifiedSshIdentity {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub host_key: String,
+}
+
 #[derive(Clone)]
 pub struct SessionHandle {
+    pub(crate) output: OutputTap,
     tx: mpsc::UnboundedSender<SessionCmd>,
     ssh_handle: SshHandle,
     terminal_encoding: TerminalEncoding,
     /// 本次连接对应的 Profile.id，用于关联持久化的 AI 对话。
     profile_id: String,
+    identity: VerifiedSshIdentity,
 }
 
 impl SessionHandle {
@@ -1013,6 +1072,9 @@ impl SessionHandle {
     }
     pub fn ssh_handle(&self) -> &SshHandle {
         &self.ssh_handle
+    }
+    pub fn identity(&self) -> &VerifiedSshIdentity {
+        &self.identity
     }
     pub fn profile_id(&self) -> &str {
         &self.profile_id
@@ -1183,6 +1245,8 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
         owner: owner.clone(),
     });
 
+    let verified_key = Arc::new(StdMutex::new(None));
+    let username = credential.username.clone();
     let (mut handle, _fwd) = establish_via_chain(
         bastion_chain,
         profile.clone(),
@@ -1190,8 +1254,18 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
         timeout_secs,
         log.clone(),
         ctx.as_ref(),
+        Some(verified_key.clone()),
     )
     .await?;
+
+    let identity = VerifiedSshIdentity {
+        host: profile.host.clone(),
+        port: profile.port,
+        username,
+        host_key: locked(&verified_key)?
+            .clone()
+            .ok_or_else(|| AppError::ssh("transfer_identity_changed", json!({})))?,
+    };
 
     log(format!(
         "Authenticating as {} ({}) ...",
@@ -1231,18 +1305,19 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
 
     let recorder = recording_path.and_then(|p| Recorder::new(p, cols, rows).ok());
 
-    let data_event = format!("ssh:data:{session_id}");
-    let close_event = format!("ssh:close:{session_id}");
+    let reader_session_id = session_id.clone();
+    let output = OutputTap::default();
+    let reader_output = output.clone();
     let terminal_encoding = profile.terminal_encoding;
     tokio::spawn(async move {
         session_task(
-            data_event,
-            close_event,
+            reader_session_id,
             channel,
             rx,
             app,
             recorder,
             terminal_encoding,
+            reader_output,
         )
         .await;
         drop(activity);
@@ -1251,10 +1326,12 @@ pub async fn connect(params: ConnectParams) -> AppResult<ConnectResult> {
     Ok(ConnectResult {
         session_id,
         handle: SessionHandle {
+            output,
             tx,
             ssh_handle,
             terminal_encoding,
             profile_id: profile.id.clone(),
+            identity,
         },
     })
 }
@@ -1269,14 +1346,16 @@ enum Event {
 }
 
 async fn session_task(
-    data_event: String,
-    close_event: String,
+    session_id: String,
     mut channel: russh::Channel<client::Msg>,
     mut rx: mpsc::UnboundedReceiver<SessionCmd>,
     app: crate::emitter::Host,
     mut recorder: Option<Recorder>,
     terminal_encoding: TerminalEncoding,
+    output: OutputTap,
 ) {
+    let data_event = format!("ssh:data:{session_id}");
+    let close_event = format!("ssh:close:{session_id}");
     let mut stdout = OutputDecoder::new(terminal_encoding);
     let mut stderr = OutputDecoder::new(terminal_encoding);
     loop {
@@ -1288,11 +1367,11 @@ async fn session_task(
         match event {
             Event::Ssh(Some(ChannelMsg::Data { data })) => {
                 let data = stdout.decode(&data, false);
-                publish_output(&app, &data_event, &mut recorder, &data);
+                publish_output(&app, &data_event, &output, &mut recorder, &data);
             }
             Event::Ssh(Some(ChannelMsg::ExtendedData { data, .. })) => {
                 let data = stderr.decode(&data, false);
-                publish_output(&app, &data_event, &mut recorder, &data);
+                publish_output(&app, &data_event, &output, &mut recorder, &data);
             }
             Event::Ssh(Some(ChannelMsg::Eof | ChannelMsg::Close)) | Event::Ssh(None) => {
                 break;
@@ -1312,17 +1391,19 @@ async fn session_task(
     }
     for mut decoder in [stdout, stderr] {
         let remaining = decoder.decode(&[], true);
-        publish_output(&app, &data_event, &mut recorder, &remaining);
+        publish_output(&app, &data_event, &output, &mut recorder, &remaining);
     }
     if let Some(rec) = recorder {
         let _ = rec.finish();
     }
+    output.close();
     let _ = app.emit(&close_event, ());
 }
 
 fn publish_output(
     app: &crate::emitter::Host,
     data_event: &str,
+    output: &OutputTap,
     recorder: &mut Option<Recorder>,
     data: &[u8],
 ) {
@@ -1332,5 +1413,7 @@ fn publish_output(
     if let Some(rec) = recorder {
         let _ = rec.record(data);
     }
-    let _ = app.emit_bytes(data_event, data);
+    output.publish_ref(data, || {
+        let _ = app.emit_bytes(data_event, data);
+    });
 }

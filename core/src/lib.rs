@@ -9,6 +9,7 @@ pub mod automation_discovery;
 #[doc(hidden)]
 pub use automation::terminal_mcp_tools;
 pub mod ai;
+pub mod aws;
 pub mod commands;
 pub mod crypto;
 pub mod db;

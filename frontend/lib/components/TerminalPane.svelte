@@ -26,6 +26,8 @@
     import {registerClipboardOscHandler} from "../osc/clipboard.ts";
     import {createCommandBlockTracker, type CommandBlock, type CommandBlockTracker} from "../terminal/command-blocks.ts";
     import {readViewportSnapshot, readViewportText} from "../terminal/viewport-snapshot.ts";
+    import {trackReportExcerpts} from "../terminal/report-excerpt.ts";
+    import {addToReport} from "../terminal/add-to-report.ts";
     import {createFoldStore, type FoldStore} from "../terminal/folds.ts";
     import {
         TERMINAL_SCROLLBACK_LINES,
@@ -40,13 +42,22 @@
     import {decodeStreamChunk} from "../terminal/stream-decode.ts";
     import {terminalRowHeight} from "../terminal/row-height.ts";
 
-    import {extractBlockFirstLogicalLine, extractBlockTexts, extractBlocksText} from "../terminal/block-content.ts";
+    import {
+        extractBlockFirstLogicalLine,
+        extractBlockTexts,
+        extractBlockTextForAi,
+        formatBlockClipboardText,
+        formatFoldLabel,
+        snapshotBlockTextsForCopy,
+        visibleBlockEndLine,
+    } from "../terminal/block-content.ts";
     import {redactCommandBlockTexts} from "../terminal/command-block-redaction.ts";
     import {setupTouchScroll} from "../terminal/touch-scroll.ts";
     import {setupTerminalSoftKeyboard} from "../terminal/soft-keyboard.ts";
     import {registerBracketedPasteProvider, unregisterBracketedPasteProvider} from "../terminal/bracketed-paste.ts";
     import {registerAlternateScreenProvider, unregisterAlternateScreenProvider} from "../terminal/alternate-screen.ts";
     import {setupXtermIme229Workaround} from "../terminal/xterm-ime-229-workaround.ts";
+    import {setupXtermNativeTouch} from "../terminal/xterm-native-touch.ts";
     import {disposeWebglAddon} from "../terminal/webgl-addon.ts";
     import {createReservedSessionAttempt} from "../terminal/reserved-session-attempt.ts";
     import {sessionCleanupScope} from "../stores/session-cleanup.svelte.ts";
@@ -265,6 +276,7 @@
     const observedOpsPilotBlockIds = new Set<number>();
     const pendingOpsPilotBlockIds = new Set<number>();
     const opsPilotController = createOpsPilotTerminalController({invoke});
+    let reportCapture: ReturnType<typeof trackReportExcerpts> | undefined;
     // `connectAndWire` crosses several awaits. The generation guards the whole
     // component flow; ReservedSessionAttempt owns the finer Pending/Ready state.
     let connectGeneration = 0;
@@ -285,6 +297,39 @@
         if (!showSearch) return;
         // Search is local to its focused pane; sibling Home panes keep keyboard navigation.
         return registerBack({ enabled: () => showSearch && app.activePaneId() === tabId, handle: closeSearch });
+    });
+
+    // The native selection menu belongs to read-only terminal output.
+    // Bind its paste action to this connection, including across reconnects.
+    $effect(() => {
+        const sid = sessionId;
+        if (!sid || disconnected) return;
+        const host = containerEl;
+        const eventName = `terminal:paste:${sid}`;
+        const canPaste = () => !destroyed && !disconnected && sessionId === sid
+            && !app.settingsActive()
+            && app.paneIdsForWorkspace(app.activeWorkspaceId()).includes(tabId);
+        const onPaste = async (event: Event) => {
+            if (!canPaste()) return;
+            const { text, error, readClipboard: shouldRead } = (event as CustomEvent<{
+                text?: string; error?: string; readClipboard?: boolean;
+            }>).detail ?? {};
+            if (typeof error === "string") {
+                toast.error(t("error.window_clipboard_failed", { op: "read", err: error }));
+            } else if (typeof text === "string") {
+                pasteText(text);
+            } else if (shouldRead === true) {
+                try {
+                    const value = await readClipboard();
+                    // The clipboard permission prompt can outlive this connection or pane.
+                    if (canPaste()) pasteText(value);
+                } catch (error) {
+                    if (canPaste()) toast.error(errMsg(error));
+                }
+            }
+        };
+        host.addEventListener(eventName, onPaste);
+        return () => host.removeEventListener(eventName, onPaste);
     });
 
     // Command block overlay state. `paintTick` is a dumb counter we bump
@@ -397,9 +442,7 @@
             // Full fold leaves only the command row. An automatic prefix fold
             // keeps the newest output rows visible, so its bar still spans them.
             const startLine = b.start.line;
-            const endLine = fold?.kind === "full"
-                ? b.start.line
-                : b.end && !b.end.isDisposed ? b.end.line : cursorAbs;
+            const endLine = visibleBlockEndLine(b, cursorAbs, fold);
             const top = Math.max(startLine, viewportY);
             const bot = Math.min(endLine, viewportY + rows - 1);
             if (top > bot) continue;
@@ -524,16 +567,14 @@
 
     async function copyBlocksAsText(blocks: CommandBlock[]) {
         if (!terminal || blocks.length === 0) return;
-        // 传 foldStore：折叠块走 saved body，否则会被拉到 cursorAbs 把后续
-        // 命令输出全卷进来（PR #24 reviewer 发现的 bug）
-        const blockTexts = extractBlockTexts(terminal, blocks, foldStore);
-        if (blockTexts.length === 0) return;
         // arboard (not navigator.clipboard) so this process — not WebKitGTK —
         // owns the X11 CLIPBOARD selection. Otherwise a later arboard-based
         // paste (clipboard_read) deadlocks on its own WebView and times out.
         try {
+            const blockTexts = snapshotBlockTextsForCopy(terminal, blocks, foldStore);
+            if (blockTexts.length === 0) return;
             const redaction = await app.loadCommandBlockRedaction(true);
-            const text = redactCommandBlockTexts(blockTexts, redaction).join("\n");
+            const text = formatBlockClipboardText(blockTexts, redaction);
             if (!text) return;
             await writeClipboard(text);
             clearBlockSelection();
@@ -554,19 +595,17 @@
         // 关键：clipboard.write 必须**同步**地在 click handler 里调用，
         // ClipboardItem 接受 Promise<Blob> 由浏览器自己等。中间任何 await
         // 都会让 user gesture 失效 → NotAllowedError。
-        const term = terminal;
-        const fs = foldStore;
         try {
             // Re-read the policy for each copy. This is infrequent, keeps sync
             // imports immediately visible, and fails closed if DB/regex loading
             // fails. ClipboardItem receives the promise while the user gesture
             // is still active, so the async read does not break clipboard access.
-            const pngPromise = app.loadCommandBlockRedaction(true)
-                .then((redaction) => renderBlocksToBlob(term, blocks, { theme: baseTermTheme }, fs, redaction))
-                .then((blob) => {
-                    if (!blob) throw new Error("render produced no blob");
-                    return blob;
-                });
+            const pngPromise = renderBlocksToBlob(
+                terminal, blocks, { theme: baseTermTheme }, foldStore, () => app.loadCommandBlockRedaction(true),
+            ).then((blob) => {
+                if (!blob) throw new Error("render produced no blob");
+                return blob;
+            });
             navigator.clipboard
                 .write([new ClipboardItem({ "image/png": pngPromise })])
                 .then(() => clearBlockSelection())
@@ -581,7 +620,7 @@
      *  面板绑定 activeTabId，而右键的终端就是 activeTab，所以 tabId 必然对得上。 */
     function sendBlocksToAi(blocks: CommandBlock[]) {
         if (!terminal || blocks.length === 0) return;
-        const text = extractBlocksText(terminal, blocks, foldStore);
+        const text = extractBlockTextForAi(terminal, blocks, foldStore);
         if (!text) return;
         app.openAiPanel(tabId);
         ai.prefillInput(tabId, text);
@@ -668,6 +707,7 @@
     let reconnectDisposable: IDisposable | undefined;
     let resizeObs: ResizeObserver;
     let ime229WorkaroundCleanup: (() => void) | undefined;
+    let nativeTouchCleanup: (() => void) | undefined;
     let softKeyboard = $state.raw<ReturnType<typeof setupTerminalSoftKeyboard>>();
     let softKeyboardRequested = $state(false);
     let touchScrollCleanup: (() => void) | undefined;
@@ -938,6 +978,7 @@
         docker_exec:  { write: "pty_write", resize: "pty_resize", data: "pty:data", close: "pty:close", closeCmd: "pty_close" },
         kubectl_exec: { write: "pty_write", resize: "pty_resize", data: "pty:data", close: "pty:close", closeCmd: "pty_close" },
         aws_ssm:     { write: "pty_write", resize: "pty_resize", data: "pty:data", close: "pty:close", closeCmd: "pty_close" },
+        aws_native:  { write: "aws_ssm_write", resize: "aws_ssm_resize", data: "ssm:data", close: "ssm:close", closeCmd: "aws_ssm_close" },
         serial: { write: "serial_write", resize: null,            data: "serial:data", close: "serial:close", closeCmd: "serial_close" },
         telnet: { write: "telnet_write", resize: "telnet_resize", data: "telnet:data", close: "telnet:close", closeCmd: "telnet_close" },
     };
@@ -1265,11 +1306,11 @@
         // settings. Returns without preventDefault/stopPropagation so xterm's own
         // listener and the OS-native menu both run, identical to the "menu" path.
         const menuModifier = keymap.isMac ? e.metaKey : e.ctrlKey;
-        if (menuModifier && app.ctrlRightClickMenu() && app.rightClickAction() !== "menu") {
+        const action = app.rightClickAction();
+        if (action === "menu" || (menuModifier && app.ctrlRightClickMenu())) {
+            reportCapture?.captureMenu(e);
             return;
         }
-        const action = app.rightClickAction();
-        if (action === "menu") return; // let xterm + the native system menu through
         e.preventDefault();
         e.stopPropagation();
         if (action === "paste") {
@@ -1319,6 +1360,7 @@
      * The frontend reserves the canonical session id before spawn, so listeners
      * exist before a fast child process or peer can produce its first byte. */
     async function createSessionEventSubscription(sid: string): Promise<UnlistenFn> {
+        reportCapture?.startSession(sid);
         const listeners: UnlistenFn[] = [];
         try {
             listeners.push(await listen<string>(`${dataEvent}:${sid}`, (ev) => {
@@ -1361,6 +1403,11 @@
                     beginHostKeyPrompt(ev.payload.banner, sid);
                 }));
             }
+            if (tabType === "aws_native") {
+                listeners.push(await listen<string>(`ssm:error:${sid}`, (ev) => {
+                    if (acceptsSessionEvent(sid)) toast.error(errMsg(ev.payload));
+                }));
+            }
             if (tabType === "telnet") {
                 listeners.push(await listen<boolean>(`telnet:echo:${sid}`, (ev) => {
                     if (!acceptsSessionEvent(sid)) return;
@@ -1391,7 +1438,7 @@
         // a replacement pane has a new tab ID. Other transports stay tab-local.
         cleanup: untrack(() => sessionCleanupScope(
             tabType === "serial" ? `serial:${meta.port}` : `tab:${tabId}`,
-            meta.host || meta.port || tabId,
+            app.tabs().find(tab => tab.id === tabId)?.label || meta.host || meta.port || tabId,
         )),
         makeId: () => crypto.randomUUID(),
         wireEvents: createSessionEventSubscription,
@@ -1561,9 +1608,17 @@
                 return false;
             }
             initLoginScript();
-        } else if (isLocal || isPtyConnector) {
+        } else if (isLocal || isPtyConnector || tabType === "aws_native") {
             try {
                 const opened = await reservedSessionAttempt.open((reservedId) => {
+                    if (tabType === "aws_native") {
+                        const spec = JSON.parse(meta.connectorSpec || "{}") as Extract<ConnectorSpec, { type: "aws_native" }>;
+                        return invoke<string>("aws_ssm_open", {
+                            sourceId: spec.source_id, region: spec.region,
+                            instanceId: spec.instance_id, accountId: spec.account_id,
+                            cols: terminal.cols, rows: terminal.rows, sessionId: reservedId,
+                        });
+                    }
                     if (isPtyConnector) {
                         const spec = JSON.parse(meta.connectorSpec || "{}") as ConnectorSpec;
                         return invoke<string>("pty_spawn_connector", {
@@ -1857,6 +1912,7 @@
             softKeyboard = setupTerminalSoftKeyboard({
                 helper, host: containerEl, pane: paneEl, touchAvailable: supportsTouch(),
                 keybarAvailable: app.capabilities().terminalKeybar,
+                nativeTouchInput: isIOS,
                 onRequestedChange: (requested) => {
                     softKeyboardRequested = requested;
                     if (app.activeTabId() === tabId && !app.settingsActive()) {
@@ -1867,6 +1923,7 @@
         }
         // The handler consumes touch events only; mouse/wheel input keeps xterm's path.
         touchScrollCleanup = setupTouchScroll(containerEl, terminal);
+        nativeTouchCleanup = setupXtermNativeTouch({ terminal, host: containerEl, enabled: isIOS });
 
         // Metadata may resolve after activation; keep any focus the user moved meanwhile.
         if (app.activeTabId() === tabId && !app.settingsActive()
@@ -1891,7 +1948,7 @@
             sendText,
             focus: () => terminal.focus(),
             readViewport: () => readViewportSnapshot(terminal),
-            readViewportText: () => readViewportText(terminal),
+            readViewportText: (recentRows) => readViewportText(terminal, recentRows),
         });
         // Expose xterm's live bracketed-paste mode so the AI store can wrap
         // AI-driven pastes the same way xterm wraps manual ones. See
@@ -1905,6 +1962,10 @@
         // xterm/WebView handle the event). See onSelectMouseUp / onTerminalContextMenu.
         containerEl.addEventListener("mouseup", onSelectMouseUp);
         containerEl.addEventListener("contextmenu", onTerminalContextMenu, { capture: true });
+        reportCapture = trackReportExcerpts(containerEl, terminal, tabId, () => {
+            const tab = app.tabs().find(candidate => candidate.id === tabId);
+            return tab ? app.tabLabel(tab) : tabId;
+        }, keymap.isMac);
 
         // App-level terminal shortcuts (search / SFTP / snippet / copy / paste).
         // Bindings are user-customizable (lib/keyboard/keymap.ts); read live so a
@@ -1914,7 +1975,13 @@
             switch (id) {
                 case "term.search": openSearch(); break;
                 case "term.sftp": app.navigate("sftp"); break;
-                case "term.snippet": app.openSnippetPicker(); break;
+                case "term.snippet": app.openSnippetPicker(tabId); break;
+                case "term.addToReport": {
+                    const excerpt = reportCapture?.forShortcut();
+                    if (excerpt) void addToReport(excerpt);
+                    else toast.info(t("report.point_to_line"));
+                    break;
+                }
                 case "term.paste": readClipboard().then(pasteText).catch((error) => toast.error(errMsg(error))); break;
                 case "term.copy": void copySelection(); break;
             }
@@ -1926,20 +1993,20 @@
                 acceptNextCommand(nextCommandSuggestions[0]);
                 return false;
             }
+            for (const a of ACTIONS) {
+                if (a.surface !== "terminal") continue;
+                if (!matchBinding(e, keymap.binding(a.id))) continue;
+                // SFTP only applies to SSH sessions; other transports keep the key.
+                if (a.id === "term.sftp" && !isSsh) continue;
+                e.preventDefault();
+                runTerminalShortcut(a.id);
+                return false;
+            }
             // macOS Option+←/→ word jump — xterm 6 dropped xterm 5's rewrite to
             // Meta-b/f (upstream #4538/#5389), so inject it ourselves. input()
             // feeds the same onData → PTY path as a real keystroke.
             const wordMotion = optionArrowWordMotion(e, keymap.isMac);
             if (wordMotion) { e.preventDefault(); terminal.input(wordMotion); return false; }
-            for (const a of ACTIONS) {
-                if (a.surface !== "terminal") continue;
-                if (!matchBinding(e, keymap.binding(a.id))) continue;
-                // SFTP only applies to SSH sessions; other transports keep the key.
-                if (a.id === "term.sftp" && !isSsh) return true;
-                e.preventDefault();
-                runTerminalShortcut(a.id);
-                return false;
-            }
             return true;
         });
 
@@ -2157,6 +2224,7 @@
         window.removeEventListener("keydown", onWindowKeyDown);
         containerEl?.removeEventListener("mouseup", onSelectMouseUp);
         containerEl?.removeEventListener("contextmenu", onTerminalContextMenu, { capture: true });
+        reportCapture?.dispose();
         dataDisposable?.dispose();
         dataDisposable = undefined;
         resizeDisposable?.dispose();
@@ -2184,6 +2252,7 @@
         resizeObs?.disconnect();
         ime229WorkaroundCleanup?.();
         ime229WorkaroundCleanup = undefined;
+        nativeTouchCleanup?.();
         if (softKeyboard) {
             app.unregisterSoftKeyboardToggle(softKeyboard.toggle);
             softKeyboard.dispose();
@@ -2246,7 +2315,7 @@
     {/if}
     <div class="term-wrap" class:soft-keyboard={softKeyboardRequested} class:no-block-bar={!app.commandBlockBar()}>
         {#if waveColor}<EnvironmentWave color={waveColor} />{/if}
-        <div class="xterm-host" bind:this={containerEl}></div>
+        <div class="xterm-host" data-terminal-session={disconnected ? undefined : sessionId ?? undefined} bind:this={containerEl}></div>
         {#if backlogBytes > BACKLOG_INDICATOR_BYTES}
             <div class="backlog-badge">
                 <span>{formatBacklogBytes(backlogBytes)}</span>
@@ -2308,7 +2377,7 @@
             {#each blockRects as r (r.id)}
                 {#if r.folded}
                     <div class="fold-label" style="top: calc({r.y}px + 4px);">
-                        ⋯ {r.foldCount} {r.foldCount === 1 ? "line" : "lines"}
+                        {formatFoldLabel(r.foldCount)}
                     </div>
                 {/if}
             {/each}

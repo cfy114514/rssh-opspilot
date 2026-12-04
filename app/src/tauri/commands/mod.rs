@@ -1,6 +1,7 @@
 pub mod ai;
 #[cfg(any(windows, macos, linux))]
 pub mod automation;
+pub mod aws;
 #[cfg(any(windows, macos, linux))]
 pub mod cli;
 pub mod clipboard;
@@ -10,6 +11,7 @@ pub mod external;
 pub mod files;
 pub mod forward;
 pub mod group;
+pub mod incident_report;
 pub mod lifecycle;
 pub mod mcp;
 pub mod opspilot_memory;

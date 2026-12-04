@@ -387,6 +387,7 @@ pub enum DynamicDiscoveryPlatform {
     #[serde(rename = "k8s")]
     K8s,
     AwsSsm,
+    AwsNative,
 }
 
 fn default_container_shell() -> String {
@@ -416,6 +417,11 @@ pub enum DynamicDiscoveryConfig {
         #[serde(default)]
         only_ssm_available: bool,
     },
+    AwsNative {
+        region: String,
+        #[serde(default)]
+        only_ssm_available: bool,
+    },
 }
 
 impl DynamicDiscoveryConfig {
@@ -424,6 +430,7 @@ impl DynamicDiscoveryConfig {
             Self::Docker { .. } => DynamicDiscoveryPlatform::Docker,
             Self::K8s { .. } => DynamicDiscoveryPlatform::K8s,
             Self::AwsSsm { .. } => DynamicDiscoveryPlatform::AwsSsm,
+            Self::AwsNative { .. } => DynamicDiscoveryPlatform::AwsNative,
         }
     }
 }
@@ -476,6 +483,12 @@ pub enum ConnectorSpec {
     },
     AwsSsm {
         profile: String,
+        region: String,
+        instance_id: String,
+        account_id: String,
+    },
+    AwsNative {
+        source_id: String,
         region: String,
         instance_id: String,
         account_id: String,
@@ -560,10 +573,20 @@ pub struct HighlightRule {
 
 // --- Snippet ---
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snippet {
     pub name: String,
     pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<SnippetParameter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetParameter {
+    /// Literal text to replace in the original command.
+    pub name: String,
+    pub default_value: Option<String>,
 }
 
 // --- Plugin ---
