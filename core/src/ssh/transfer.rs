@@ -325,8 +325,12 @@ async fn run_transfer(
             }
         })
         .await?;
+        // The first receiver bytes must advance progress even after a fast source read.
+        let mut first_receiver_chunk = true;
         let partial_prefix = digest(receiver, &part, offset, &cancel, |n| {
-            if cadence.should_emit(Instant::now(), n == offset) {
+            let boundary = first_receiver_chunk || n == offset;
+            first_receiver_chunk = false;
+            if cadence.should_emit(Instant::now(), boundary) {
                 progress(
                     host,
                     transfer_id,
@@ -1400,7 +1404,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "sftp_transfer_backup_preserved");
         let backup = state.backup_path().unwrap().to_owned();
-        assert!(error.to_string().contains(&backup));
+        let AppError::Sftp(details) = error else {
+            panic!("expected SFTP backup error")
+        };
+        assert_eq!(details.params["backup"], backup);
         assert_eq!(std::fs::read(&backup).unwrap(), b"original");
         assert_eq!(
             std::fs::read(state.part_path().unwrap()).unwrap(),
@@ -1425,7 +1432,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "sftp_transfer_backup_failed");
-        assert!(error.to_string().contains(&dest));
+        let AppError::Sftp(details) = error else {
+            panic!("expected SFTP backup error")
+        };
+        assert_eq!(details.params["destination"], dest);
         assert!(state.backup_path().is_none());
         assert_eq!(std::fs::read(&dest).unwrap(), b"original");
         assert_eq!(
@@ -1476,7 +1486,11 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.code(), "sftp_transfer_backup_location_unknown");
             let backup = state.backup_path().unwrap().to_owned();
-            assert!(error.to_string().contains(&dest) && error.to_string().contains(&backup));
+            let AppError::Sftp(details) = error else {
+                panic!("expected SFTP backup error")
+            };
+            assert_eq!(details.params["destination"], dest);
+            assert_eq!(details.params["backup"], backup);
             assert_eq!(
                 std::fs::read(if moved { &backup } else { &dest }).unwrap(),
                 b"original"
