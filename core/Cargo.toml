@@ -18,11 +18,9 @@ encoding_rs = { workspace = true }
 
 # SSH — 0.49+ merged russh-keys into russh::keys. RSA server-sig-algs
 # support via PrivateKeyWithHashAlg + best_supported_rsa_hash().
-# 0.62.7 closes CVE-2026-48110 (GHSA-4r3c-5hpg-58qr, issue #235). It
-# pins ssh-key itself and states its own RustCrypto requirements, which
-# resolve against stable pkcs5/pkcs8/ed25519 now — the 0.60-era local
-# exact-pins are gone with it.
-russh = "0.62.7"
+# 0.65.4 includes the GHSA-w3jg-pjxf-73p4 hybrid KEX fix and later fixes.
+# Let russh select its compatible ssh-key and RustCrypto dependencies.
+russh = "0.65.4"
 tokio = { workspace = true, features = ["sync", "macros", "net", "io-util", "rt", "process", "time", "fs", "rt-multi-thread"] }
 async-trait = { workspace = true }
 

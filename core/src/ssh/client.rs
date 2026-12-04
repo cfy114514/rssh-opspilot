@@ -208,8 +208,56 @@ impl client::Handler for SshHandler {
 
     fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
+        server_host_key: &russh::keys::PublicKeyOrCertificate,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        // Preserve the raw-key known_hosts policy. A host certificate needs
+        // separate CA/principal validation, not trust in its embedded key.
+        let check = match server_host_key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => {
+                Some(self.check_raw_host_key(key))
+            }
+            russh::keys::PublicKeyOrCertificate::Certificate(_) => None,
+        };
+        async move {
+            match check {
+                Some(check) => check.await,
+                None => Ok(false),
+            }
+        }
+    }
+
+    fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        if let Ok(mut router) = self.forwarded_channels.lock() {
+            router.routes.clear();
+            router.pending = None;
+        }
+        async move {
+            match reason {
+                client::DisconnectReason::ReceivedDisconnect(info) => {
+                    log::warn!(
+                        "SSH server disconnected: {:?}: {}",
+                        info.reason_code,
+                        info.message
+                    );
+                    Ok(())
+                }
+                client::DisconnectReason::Error(e) => {
+                    log::warn!("SSH session error: {e:?}");
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+impl SshHandler {
+    fn check_raw_host_key(
+        &self,
+        server_public_key: &russh::keys::ssh_key::PublicKey,
+    ) -> impl Future<Output = Result<bool, russh::Error>> + Send {
         use russh::keys::known_hosts;
         use russh::keys::HashAlg;
 
@@ -259,32 +307,6 @@ impl client::Handler for SshHandler {
                         Ok(false)
                     }
                 },
-            }
-        }
-    }
-
-    fn disconnected(
-        &mut self,
-        reason: client::DisconnectReason<Self::Error>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        if let Ok(mut router) = self.forwarded_channels.lock() {
-            router.routes.clear();
-            router.pending = None;
-        }
-        async move {
-            match reason {
-                client::DisconnectReason::ReceivedDisconnect(info) => {
-                    log::warn!(
-                        "SSH server disconnected: {:?}: {}",
-                        info.reason_code,
-                        info.message
-                    );
-                    Ok(())
-                }
-                client::DisconnectReason::Error(e) => {
-                    log::warn!("SSH session error: {e:?}");
-                    Err(e)
-                }
             }
         }
     }
@@ -752,6 +774,40 @@ async fn open_tunnel_with_timeout(
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
+
+    #[tokio::test]
+    async fn raw_host_key_preserves_headless_known_hosts_policy() {
+        use russh::client::Handler;
+        use russh::keys::{known_hosts, ssh_key::private::Ed25519Keypair, PrivateKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts_path = dir.path().join("known_hosts");
+        let trusted: PrivateKey = Ed25519Keypair::from_seed(&[7; 32]).into();
+        let changed: PrivateKey = Ed25519Keypair::from_seed(&[8; 32]).into();
+        let (mut handler, mismatch, _) = new_handler(
+            "sample.invalid",
+            22,
+            known_hosts_path.clone(),
+            null_logger(),
+            None,
+        );
+        let trusted_host_key = trusted.public_key().clone().into();
+        let changed_host_key = changed.public_key().clone().into();
+
+        assert!(!handler.check_server_key(&trusted_host_key).await.unwrap());
+        assert!(!*mismatch.lock().unwrap());
+        known_hosts::learn_known_hosts_path(
+            "sample.invalid",
+            22,
+            trusted.public_key(),
+            &known_hosts_path,
+        )
+        .unwrap();
+
+        assert!(handler.check_server_key(&trusted_host_key).await.unwrap());
+        assert!(!handler.check_server_key(&changed_host_key).await.unwrap());
+        assert!(*mismatch.lock().unwrap());
+    }
 
     #[tokio::test]
     async fn connection_log_uses_base64_stream_payload() {
