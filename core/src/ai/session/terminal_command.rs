@@ -536,6 +536,22 @@ mod tests {
         lifecycle::close_ai_session(state, &session.tab_id, &owner, Some(&session.instance_id))
             .await
             .unwrap();
+        // Let the Telnet reader finish at TCP EOF before closing its handle.
+        // Closing while its blocking read is pending can reset a Windows
+        // loopback socket instead of giving the device a clean EOF.
+        device.shutdown().await.unwrap();
+        let closed = format!("telnet:close:{target}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while events
+                .recv()
+                .await
+                .expect("terminal event channel closed")
+                .0
+                != closed
+            {}
+        })
+        .await
+        .expect("Telnet reader did not reach EOF");
         telnet::telnet_close(owner, state, target).unwrap();
         let mut remaining = Vec::new();
         device.read_to_end(&mut remaining).await.unwrap();

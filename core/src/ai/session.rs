@@ -2361,6 +2361,8 @@ impl Actor {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     type TestEvents = mpsc::UnboundedReceiver<(String, serde_json::Value)>;
@@ -3177,8 +3179,8 @@ mod tests {
         let proposal = next_event(&mut events, "download_proposed").await;
         assert_eq!(proposal["remote_path"], source.to_str().unwrap());
         assert_eq!(
-            proposal["dest_dir"],
-            destination.parent().unwrap().to_str().unwrap()
+            proposal["dest_dir"].as_str().map(Path::new),
+            destination.parent()
         );
         assert!(!destination.exists());
         session
@@ -3196,7 +3198,10 @@ mod tests {
             panic!("expected download result");
         };
         assert!(result.ok, "{}", result.message);
-        assert_eq!(result.local_path.as_deref(), destination.to_str());
+        assert_eq!(
+            result.local_path.as_deref().map(Path::new),
+            Some(destination.as_path())
+        );
         assert_eq!(result.bytes, Some(15));
         assert_eq!(
             std::fs::read(&destination).unwrap(),
@@ -3567,7 +3572,10 @@ mod tests {
         };
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.id, "download-accepted");
-        assert_eq!(result.local_path.as_deref(), local_path.to_str());
+        assert_eq!(
+            result.local_path.as_deref().map(Path::new),
+            Some(local_path.as_path())
+        );
         assert_eq!(result.bytes, Some(DOWNLOAD_BYTES.len() as u64));
         assert_eq!(std::fs::read(&local_path).unwrap(), DOWNLOAD_BYTES);
         assert!(!local_path.with_extension("log.part").exists());
